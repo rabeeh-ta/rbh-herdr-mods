@@ -1,0 +1,6 @@
+{
+  "layout:main-graph": {
+    "cmd-g": "tabs-graph.graph",
+    "cmd-shift-b": "bots.toggle"
+  }
+}

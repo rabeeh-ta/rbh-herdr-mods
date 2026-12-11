@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Bots",
+  "palette": [
+    { "title": "Bots", "command": "bots.open", "words": "bot automation schedule agent" },
+    { "title": "New bot", "command": "bots.new", "words": "bot create template" }
+  ]
+}
