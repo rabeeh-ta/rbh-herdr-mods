@@ -1,6 +1,6 @@
 # Bots
 
-Bots in the style of Orca's, for Herdr. A bot is a Claude Code or Codex agent with a job, a memory and a home folder. It
+Bots in the style of Orca's, for Herdr. A bot is a Claude Code, Codex or Antigravity (`agy`) agent with a job, a memory and a home folder. It
 works when you chat with it, on a schedule, or when something happens on GitHub, and it reports back in the Bots panel.
 
 ## Where things are
@@ -13,6 +13,14 @@ works when you chat with it, on a schedule, or when something happens on GitHub,
   The first chat in a new bot's folder stops once at Claude's "trust this folder" prompt.
 - **Model and effort:** a bot's Settings tab, as dropdowns. Claude Code offers its model aliases (Fable, Opus, Sonnet,
   Haiku, Opus plan). Codex offers its own list (`codex debug models`), and its Default comes from `~/.codex/config.toml`.
+  Antigravity's list comes from `agy models`, one line per model and effort, grouped into a model with
+  its efforts; a run passes the listed id for the effort (`--model gemini-…-low`) and never `--effort`,
+  which makes agy run a different model. Its Default is the model in `~/.gemini/antigravity-cli/settings.json`.
+- **Antigravity:** it reads the bot's `AGENTS.md` itself. Background runs are `agy -p … --output-format
+  stream-json` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, resumed with `--conversation <id>`. Permissions: Auto is
+  `--mode auto`, Full `--dangerously-skip-permissions`; Ask asks in chats, and in background runs (which can't
+  ask) allows reading and writing files and refuses shell commands (`--settings`, session-only). A memory tidy
+  only reads.
   The effort levels shown are the ones the chosen model takes. Switching agent puts both back to Default.
 - **Engine:** `bin/herdr-bot.mjs`, linked to `~/.local/bin/herdr-bot`. The panel and the bots themselves use the same
   command. `herdr-bot help` lists everything.

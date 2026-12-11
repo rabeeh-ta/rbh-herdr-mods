@@ -15,9 +15,9 @@ export const ICONS = {
   down: CHROME("chevron-down"), plus: CHROME("plus"), check: CHROME("check"), x: CHROME("x"), clock: CHROME("clock"),
   folder: CHROME("folder"), branch: CHROME("git-branch"), terminal: CHROME("terminal"), pen: CHROME("square-pen"),
   file: CHROME("file-text"), spinner: CHROME("spinner"), pin: CHROME("pin"), search: CHROME("search"), undo: OURS("undo"),
-  claude: "icons/claude.svg", codex: "icons/codex.svg", trash: OURS("trash"),
+  claude: "icons/claude.svg", codex: "icons/codex.svg", antigravity: "icons/antigravity.svg", trash: OURS("trash"),
 };
-export const AGENT_NAME = { claude: "Claude Code", codex: "Codex" };
+export const AGENT_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
 
 const stop = (_e, cx) => cx.stop_propagation();
 

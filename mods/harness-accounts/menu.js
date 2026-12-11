@@ -12,12 +12,12 @@ export function entries({ account: r, auto, first, last }) {
   return [
     !r.selected && ready && "use",
     r.identity && "rename",
-    "signin",
-    auto && "pause",       // pausing only steers automatic switching
-    auto && !first && "up",
-    auto && !last && "down",
-    !r.default && "-",
-    !r.default && "remove",
+    (!r.shared || !r.identity) && "signin",
+    auto && !r.shared && "pause",       // pausing only steers automatic switching
+    auto && !r.shared && !first && "up",
+    auto && !r.shared && !last && "down",
+    !r.default && !(r.shared && r.selected) && "-",
+    !r.default && !(r.shared && r.selected) && "remove",
   ].filter(Boolean);
 }
 

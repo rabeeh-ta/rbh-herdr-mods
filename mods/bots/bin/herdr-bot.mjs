@@ -4,7 +4,7 @@
 // A bot is a folder under ~/.herdr/bots/<id>: who it is (SOUL.md), what it remembers
 // (MEMORY.md, memory/), what it's doing for its owner (items.json), when it runs on its own
 // (automations.json), its background runs (runs/) and its workers (workers.json). This command
-// creates and changes them, runs a bot headless on Claude Code or Codex, schedules automations
+// creates and changes them, runs a bot headless on Claude Code, Codex or Antigravity, schedules automations
 // and polls GitHub through `gh` (the daemon), and starts workers as Herdr worktree spaces.
 // The Bots panel and the bots themselves both use it. Node built-ins only.
 
@@ -25,7 +25,7 @@ const VERSION = String(Math.round(fs.statSync(SELF).mtimeMs));
 const APP_HOME = process.env.HERDR_APP_HOME || path.join(HOME, ".config", "herdr-app");
 const MEMORY_CAP = 200;
 const QUIET = "[quiet]";
-const AGENT_NAME = { claude: "Claude Code", codex: "Codex" };
+const AGENT_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
 const PERMISSIONS = ["ask", "auto", "full"];
 const COLORS = ["#3b82f6", "#a855f7", "#ec4899", "#ef4444", "#f97316", "#f59e0b", "#22c55e", "#14b8a6", "#0ea5e9", "#64748b"];
 const GITHUB_EVENTS = {
@@ -212,7 +212,7 @@ function createBot(a) {
   const name = (opt(a, "name") ?? tpl?.name ?? "").trim() || fail("a bot needs --name");
   if (allBots().some((b) => b.name.toLowerCase() === name.toLowerCase())) fail(`there's already a bot called ${name}`);
   const agent = opt(a, "agent") ?? "claude";
-  if (!AGENT_NAME[agent]) fail("--agent is claude or codex");
+  if (!AGENT_NAME[agent]) fail("--agent is claude, codex or antigravity");
   const permission = opt(a, "permission") ?? "auto";
   if (!PERMISSIONS.includes(permission)) fail("--permission is ask, auto or full");
   const projects = opts(a, "project").map(checkProject);
@@ -358,17 +358,60 @@ function codexModels() {
   } catch { /* the cache below */ }
   return readJSON(cache, []);
 }
+// Antigravity lists one line per model and effort ("gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+// and a bare id for one level: "gemini-3.5-flash\tGemini 3.5 Flash (High)"). They're grouped into
+// families with their efforts; a run picks the listed id for the effort and never passes --effort,
+// which makes agy run a different model (Orca #39556).
+const AGY_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+function agyEnv() { return { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }; }
+function antigravityModels({ cached = false } = {}) {
+  const cache = path.join(STATE, "models-antigravity.json");
+  if (cached) return readJSON(cache, []);
+  const r = run("agy", ["models"], { timeout: 30000, env: agyEnv() });
+  const fams = new Map();
+  for (const line of (r.stdout ?? "").split("\n")) {
+    const [id, name] = line.split("\t").map((x) => x?.trim());
+    if (!id || !name || id === "id" || id === "model") continue;
+    const level = (name.match(/\(([^)]+)\)\s*$/)?.[1] ?? "").toLowerCase().replace(/\s+/g, "");
+    const lv = AGY_LEVELS.includes(level) ? level : null;
+    const family = lv && id.endsWith(`-${lv}`) ? id.slice(0, -lv.length - 1) : id;
+    const f = fams.get(family) ?? { id: family, name: name.replace(/\s*\([^)]*\)\s*$/, ""), about: "", efforts: [], variants: {} };
+    if (lv) { f.efforts.push(lv); f.variants[lv] = id; } else f.variants[""] = id;
+    fams.set(family, f);
+  }
+  const list = [...fams.values()].map((f) => {
+    f.efforts.sort((a, b) => AGY_LEVELS.indexOf(a) - AGY_LEVELS.indexOf(b));
+    return { ...f, defaultEffort: f.efforts.includes("high") ? "high" : f.efforts.at(-1) ?? null };
+  });
+  if (list.length) { fs.mkdirSync(STATE, { recursive: true }); writeJSON(cache, list); return list; }
+  return readJSON(cache, []);
+}
+// Its own default, from agy's settings: a model's name, like "Gemini 3.8 Flash (High)".
+function antigravityDefaults(models) {
+  const label = readJSON(path.join(HOME, ".gemini", "antigravity-cli", "settings.json"), {})?.model ?? null;
+  if (!label) return { model: null, effort: null, label: null };
+  const name = label.replace(/\s*\([^)]*\)\s*$/, ""), level = (label.match(/\(([^)]+)\)\s*$/)?.[1] ?? "").toLowerCase();
+  const f = models.find((m) => m.name === name);
+  return { model: f?.id ?? null, effort: f && AGY_LEVELS.includes(level) ? level : null, label };
+}
 function modelsFor(agent) {
   if (agent === "claude") return { agent, default: { model: null, effort: null }, models: CLAUDE_MODELS };
+  if (agent === "antigravity") { const models = antigravityModels(); return { agent, default: antigravityDefaults(models), models }; }
   return { agent, default: codexDefaults(), models: codexModels() };
 }
 // The effort levels a model takes; with no model, its agent's default model's.
 function effortsFor(agent, model) {
   const cat = modelsFor(agent);
   const m = cat.models.find((x) => x.id === (model ?? cat.default.model));
-  return m?.efforts ?? (agent === "claude" ? CLAUDE_EFFORTS : ["low", "medium", "high", "xhigh"]);
+  return m?.efforts ?? (agent === "claude" ? CLAUDE_EFFORTS : agent === "antigravity" ? [] : ["low", "medium", "high", "xhigh"]);
 }
 function modelFlags(bot) {
+  if (bot.agent === "antigravity") {
+    if (!bot.model) return [];
+    const f = antigravityModels({ cached: true }).find((m) => m.id === bot.model);
+    const id = f ? f.variants[bot.effort ?? f.defaultEffort ?? ""] ?? f.variants[f.defaultEffort ?? ""] ?? Object.values(f.variants)[0] : bot.model;
+    return ["--model", id];
+  }
   if (bot.agent === "claude") return [...(bot.model ? ["--model", bot.model] : []), ...(bot.effort ? ["--effort", bot.effort] : [])];
   return [...(bot.model ? ["-m", bot.model] : []), ...(bot.effort ? ["-c", `model_reasoning_effort="${bot.effort}"`] : [])];
 }
@@ -377,9 +420,24 @@ function modelFlags(bot) {
 
 function addDirs(bot, flag) { return bot.projects.filter((p) => fs.existsSync(p)).flatMap((p) => [flag, p]); }
 
+// Antigravity's permissions for a run nobody watches. "ask" can't ask: files can be read and
+// written, shell commands are refused. A tidy only reads. (agy 1.5 --settings, session-only.)
+const AGY_ASK = { toolPermission: "strict", permissions: { allow: ["read_file(*)", "write_file(*)"], ask: [], deny: ["command(*)"] } };
+const AGY_READ = { toolPermission: "strict", disableSlashCommands: true,
+  permissions: { allow: ["read_file(*)"], ask: [], deny: ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"] } };
+const agyPerm = (bot, headless, tidy) => tidy ? ["--settings", JSON.stringify(AGY_READ)]
+  : bot.permission === "full" ? ["--dangerously-skip-permissions"]
+  : bot.permission === "auto" ? ["--mode", "auto"]
+  : headless ? ["--settings", JSON.stringify(AGY_ASK)] : [];
+
 // The command for an interactive chat in a Herdr tab.
 function chatArgv(bot, { resume, last } = {}) {
   const rules = writeRules(bot);
+  // Antigravity reads AGENTS.md in its folder, as Codex does.
+  if (bot.agent === "antigravity") {
+    return ["agy", ...agyPerm(bot, false), ...addDirs(bot, "--add-dir"), ...modelFlags(bot),
+      ...(resume ? ["--conversation", resume] : last ? ["--continue"] : [])];
+  }
   if (bot.agent === "claude") {
     const perm = bot.permission === "full" ? ["--dangerously-skip-permissions"] : bot.permission === "auto" ? ["--permission-mode", "auto"] : [];
     return ["claude", ...perm, "--append-system-prompt-file", rules, ...addDirs(bot, "--add-dir"),
@@ -395,6 +453,10 @@ function chatArgv(bot, { resume, last } = {}) {
 // The command for a run nobody watches. `tidy` runs read-only, with no tools it needs.
 function headlessArgv(bot, { prompt, resume, out, tidy }) {
   const rules = writeRules(bot);
+  if (bot.agent === "antigravity") {
+    return ["agy", "-p", prompt, "--output-format", "stream-json", ...agyPerm(bot, true, tidy),
+      ...(tidy ? [] : addDirs(bot, "--add-dir")), ...modelFlags(bot), ...(resume ? ["--conversation", resume] : [])];
+  }
   if (bot.agent === "claude") {
     const perm = tidy ? ["--permission-mode", "dontAsk"]
       : bot.permission === "full" ? ["--dangerously-skip-permissions"]
@@ -468,7 +530,7 @@ async function runner(botId, runId) {
   try {
     child = spawn(argv[0], argv.slice(1), {
       cwd: botDir(botId), detached: true, stdio: ["ignore", fd, fd],
-      env: { ...process.env, HERDR_BOT: botId, HERDR_BOT_RUN: runId },
+      env: { ...(bot.agent === "antigravity" ? agyEnv() : process.env), HERDR_BOT: botId, HERDR_BOT_RUN: runId },
     });
   } catch (e) {
     finish(bot, runId, { status: "failed", error: `couldn't start ${argv[0]}: ${e.message}` });
@@ -477,7 +539,7 @@ async function runner(botId, runId) {
   update(file, rec, (r) => { r.pid = child.pid; });
   const code = await new Promise((res) => { child.on("error", () => res(127)); child.on("exit", (c, sig) => res(c ?? (sig ? 143 : 1))); });
   fs.closeSync(fd);
-  const parsed = bot.agent === "claude" ? parseClaude(readText(log) ?? "") : parseCodex(readText(log) ?? "", readText(out));
+  const parsed = parseRun(bot.agent, readText(log) ?? "", readText(out));
   const cancelled = readJSON(file, {}).cancel;
   const ok = code === 0 && !parsed.error && parsed.result != null;
   finish(bot, runId, {
@@ -516,6 +578,32 @@ function parseCodex(text, last) {
   const result = last?.trim() ? last.trim() : message;
   return { session, result, error: result != null && !error ? null : error, cost: null };
 }
+
+// Antigravity's stream-json: an "init" event with the conversation id, step updates, then a
+// "result" event with status, response and token usage (agy 1.5).
+function parseAntigravity(text) {
+  let session = null, result = null, error = null, said = null;
+  const parts = new Map();
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    const r = e.result ?? (e.event ? null : e);    // stream-json, or plain json
+    if (e.conversation_id) session = e.conversation_id;
+    const st = e.step_update;
+    if (st?.conversation_id) session = st.conversation_id;
+    if (st?.step_type === "agent_response" && st.text_delta) parts.set(st.step_index, (parts.get(st.step_index) ?? "") + st.text_delta);
+    if (st?.step_type === "agent_response" && st.state === "DONE") said = parts.get(st.step_index) ?? said;
+    if (e.event === "error" || e.error) error = e.error?.message ?? e.message ?? (typeof e.error === "string" ? e.error : "the run failed");
+    if (r && (e.event === "result" || r.status)) {
+      if (r.conversation_id) session = r.conversation_id;
+      if (r.status === "SUCCESS") result = r.response ?? "";
+      else error = r.error?.message ?? r.error ?? r.response ?? `the run ended: ${r.status ?? "unknown"}`;
+    }
+  }
+  if (result == null && !error && said != null) result = said;
+  return { session, result: result?.trim() ?? null, error: result != null ? null : error, cost: null };
+}
+const parseRun = (agent, log, last) => agent === "claude" ? parseClaude(log) : agent === "antigravity" ? parseAntigravity(log) : parseCodex(log, last);
 
 function finish(bot, runId, fields) {
   const rec = update(runFile(bot.id, runId), {}, (r) => {
@@ -562,7 +650,7 @@ function reconcile(bot) {
     if (r.status !== "running" || alive(r.runner) || alive(r.pid)) continue;
     if (now() - r.started < 5000) continue;
     const log = readText(botFile(bot.id, path.join("runs", `${r.id}.log`))) ?? "";
-    const p = bot.agent === "claude" ? parseClaude(log) : parseCodex(log, readText(botFile(bot.id, path.join("runs", `${r.id}.md`))));
+    const p = parseRun(bot.agent, log, readText(botFile(bot.id, path.join("runs", `${r.id}.md`))));
     finish(bot, r.id, p.result != null && !p.error
       ? { status: "done", session: p.session, result: p.result, cost: p.cost }
       : { status: "failed", session: p.session, error: p.error || "Stopped before it finished (Herdr or the computer restarted)." });
@@ -1097,7 +1185,7 @@ function hcTerminals() {
 }
 function liveChats(bot, terms = hcTerminals()) {
   const home = botDir(bot.id);
-  return terms.filter((t) => t.state === "live" && t.cwd === home && /claude|codex/.test(t.agent ?? "")).map((t) => ({ address: t.address, status: t.status ?? "idle", agent: t.agent }));
+  return terms.filter((t) => t.state === "live" && t.cwd === home && /claude|codex|antigravity|agy/.test(t.agent ?? "")).map((t) => ({ address: t.address, status: t.status ?? "idle", agent: t.agent }));
 }
 
 function worktreeDir() {
@@ -1277,7 +1365,7 @@ function setCommand(a, bot) {
     } else if (key === "emoji") b.emoji = value || "🤖";
     else if (key === "color") { if (!/^#[0-9a-f]{6}$/i.test(value)) fail("a color like #3b82f6"); b.color = value; }
     else if (key === "agent") {
-      if (!AGENT_NAME[value]) fail("claude or codex");
+      if (!AGENT_NAME[value]) fail("claude, codex or antigravity");
       // A model and an effort belong to their agent: a new agent starts on its defaults.
       if (b.agent !== value) { b.model = null; b.effort = null; }
       b.agent = value;
@@ -1330,9 +1418,9 @@ const HELP = `herdr-bot: Herdr's bots.
 
 Bots
   herdr-bot ls [--json]                         every bot (the panel's view with --json)
-  herdr-bot create --name N [--agent claude|codex] [--purpose '...'] [--template id] [--project path]... [--emoji 🤖] [--color #hex] [--permission ask|auto|full]
+  herdr-bot create --name N [--agent claude|codex|antigravity] [--purpose '...'] [--template id] [--project path]... [--emoji 🤖] [--color #hex] [--permission ask|auto|full]
   herdr-bot set <key> <value> [--bot B]         name, emoji, color, agent, model, effort, permission, paused, upkeep (nightly|weekly|off)
-  herdr-bot models --agent claude|codex [--json]  the models and effort levels the agent takes
+  herdr-bot models --agent claude|codex|antigravity [--json]  the models and effort levels the agent takes
   herdr-bot delete --bot B                      moves it to ~/.herdr/bots/.trash
   herdr-bot templates [--json]
   herdr-bot projects [add|remove <path>]
@@ -1353,7 +1441,7 @@ Automations
             | --github ${Object.keys(GITHUB_EVENTS).join("|")} [--repo owner/name]
 
 Workers (code work in its own git worktree, shown as a Herdr space)
-  herdr-bot worker start --repo <path> --task '...' [--item <n>] [--branch name] [--base ref] [--agent claude|codex]
+  herdr-bot worker start --repo <path> --task '...' [--item <n>] [--branch name] [--base ref] [--agent claude|codex|antigravity]
   herdr-bot worker list [--all] | read <id> | send <id> --text '...' | stop <id> | remove <id> [--force] | report <id> --text '...' [--status done|blocked]
 
 Memory

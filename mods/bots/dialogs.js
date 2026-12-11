@@ -114,8 +114,9 @@ export class NewBot {
     if (!checking()) cx.spawn(async (cx) => {
       try {
         const list = await knownAgents();
-        this.installed = { claude: list.some((a) => a.key === "claude" && a.installed), codex: list.some((a) => a.key === "codex" && a.installed) };
-        if (!this.installed.claude && this.installed.codex) this.agent = "codex";
+        const has = (k) => list.some((a) => a.key === k && a.installed);
+        this.installed = { claude: has("claude"), codex: has("codex"), antigravity: has("antigravity") };
+        if (!this.installed.claude) this.agent = ["codex", "antigravity"].find((k) => this.installed[k]) ?? this.agent;
       } catch { this.installed = null; }
       cx.notify();
     });
@@ -203,7 +204,8 @@ export class NewBot {
   }
 
   formPage(t) {
-    const agentChoice = [["claude", "Claude Code", this.installed && !this.installed.claude], ["codex", "Codex", this.installed && !this.installed.codex]];
+    const agentChoice = [["claude", "Claude Code", this.installed && !this.installed.claude], ["codex", "Codex", this.installed && !this.installed.codex],
+      ["antigravity", "Antigravity", this.installed && !this.installed.antigravity]];
     const perm = {
       ask: "Asks before commands and edits. Background runs skip what needs approval.",
       auto: "Approves routine actions and refuses risky ones, in chats and runs.",

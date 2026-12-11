@@ -28,6 +28,14 @@ Settings
   harness-accounts set KEY JSON                autoSwitch, threshold, retryLimited, handoff,
                                                onSwitch ("ask"|"restart"|"keep"), showLeft
   harness-accounts doctor                      is the wrapper first on PATH in zsh?
+
+Antigravity (agy) keeps one login per Mac, in the Keychain (gemini / antigravity). Its
+accounts are saved copies of that login: `use` writes one back, so new agy sessions
+switch; they don't run side by side. The login agy has now is saved on its own.
+  harness-accounts new antigravity             a pending account; `login` signs it in
+  harness-accounts login antigravity ID        saves the current login, signs agy out, runs
+                                               agy to sign in another account, saves that
+  harness-accounts use|remove|name|usage antigravity ...   as above
 """
 import base64
 import fcntl
@@ -175,9 +183,9 @@ def save_state(st):
     write_json(STATE, st)
 
 
-def tool_arg(value):
-    if value not in TOOLS:
-        fail("say claude or codex", 64)
+def tool_arg(value, agy=False):
+    if value not in TOOLS and not (agy and value == AGY):
+        fail("say claude, codex or antigravity" if agy else "say claude or codex", 64)
     return value
 
 
@@ -461,7 +469,7 @@ def store_usage(reports):
     with Lock("usage"):
         cache = usage_cache()
         cache.update(reports)
-        known = {f"{t}:{i}" for t in TOOLS for i in ["default"] + account_ids(t)}
+        known = {f"{t}:{i}" for t in TOOLS for i in ["default"] + account_ids(t)} | {f"{AGY}:{i}" for i in account_ids(AGY)}
         write_json(USAGE, {k: v for k, v in cache.items() if k in known})
 
 
@@ -872,6 +880,288 @@ def handoff_pane(pane, target_account):
 
 # ---- commands -------------------------------------------------------------------------
 
+# ---- Antigravity -----------------------------------------------------------------------
+# agy keeps its login in the Keychain as a go-keyring value (go-keyring-base64:<json>), or,
+# without a Keychain item, in ~/.gemini/antigravity-cli/antigravity-oauth-token. The JSON:
+# {"auth_method", "id_token_email", "token": {"access_token", "refresh_token", "expiry"}}.
+# After Orca's native Antigravity accounts.
+
+AGY = "antigravity"
+NAME[AGY] = "Antigravity"
+AGY_SERVICE, AGY_USER = "gemini", "antigravity"
+AGY_FILE = os.path.join(HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+
+
+def agy_env():
+    env = dict(os.environ)
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    return env
+
+
+def agy_read():
+    """agy's current login, as stored (the raw string), or None."""
+    try:
+        r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", AGY_SERVICE, "-a", AGY_USER, "-w"],
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        with open(AGY_FILE, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def agy_uses_file():
+    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", AGY_SERVICE, "-a", AGY_USER],
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    return r.returncode != 0 and os.path.exists(AGY_FILE)
+
+
+def agy_write(raw):
+    """Make `raw` agy's login, where agy keeps it, and check it reads back."""
+    if agy_uses_file():
+        write_private(AGY_FILE, raw)
+    else:
+        if len(raw) > 4000 or "\n" in raw or '"' in raw:
+            fail("that Antigravity login can't be written back", 70)
+        cmd = f'add-generic-password -U -s "{AGY_SERVICE}" -a "{AGY_USER}" -w "{raw}"\n'
+        r = subprocess.run(["/usr/bin/security", "-i"], input=cmd, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            fail("couldn't write agy's login to the Keychain", 70)
+    if agy_read() != raw:
+        fail("agy's login didn't change", 70)
+
+
+def agy_signout():
+    subprocess.run(["/usr/bin/security", "delete-generic-password", "-s", AGY_SERVICE, "-a", AGY_USER],
+                   capture_output=True, stdin=subprocess.DEVNULL)
+    if os.path.exists(AGY_FILE):
+        os.remove(AGY_FILE)
+
+
+def agy_decode(raw):
+    if not raw:
+        return {}
+    try:
+        if raw.startswith("go-keyring-base64:"):
+            return json.loads(base64.b64decode(raw.split(":", 1)[1]))
+        if raw.startswith("go-keyring-encoded:"):
+            return json.loads(bytes.fromhex(raw.split(":", 1)[1]))
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+def agy_identity(raw):
+    d = agy_decode(raw)
+    if not d:
+        return None
+    token = d.get("token") if isinstance(d.get("token"), dict) else d
+    claims = jwt_payload(d.get("id_token") or token.get("id_token") or "")
+    email = claims.get("email") if claims.get("email_verified") is True else None
+    email = email or d.get("id_token_email")
+    if not email and token.get("access_token"):
+        status, body = curl_json("https://openidconnect.googleapis.com/v1/userinfo",
+                                 {"Authorization": f"Bearer {token['access_token']}"})
+        if status == 200:
+            email = (json.loads(body) or {}).get("email")
+    return {"email": email or "Google account", "org": "", "orgId": "",
+            "method": d.get("auth_method") or "", "refresh": token.get("refresh_token") or ""}
+
+
+def agy_same(a, b):
+    """Two logins of one account: the same refresh token, or the same email and method."""
+    if not a or not b:
+        return False
+    return (a["refresh"] and a["refresh"] == b["refresh"]) or (
+        a["email"] == b["email"] and a["email"] != "Google account" and a["method"] == b["method"])
+
+
+def agy_login_file(account_id):
+    return os.path.join(ROOT, AGY, account_id, "login")
+
+
+def agy_saved(account_id):
+    try:
+        with open(agy_login_file(account_id), encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def agy_new_id():
+    os.makedirs(os.path.join(ROOT, AGY), mode=0o700, exist_ok=True)
+    account_id = uuid.uuid4().hex[:8]
+    path = os.path.join(ROOT, AGY, account_id)
+    os.mkdir(path, 0o700)
+    write_private(os.path.join(path, ".harness-account"), json.dumps({"tool": AGY, "created": time.time()}) + "\n")
+    return account_id
+
+
+def agy_store(account_id, raw, who):
+    write_private(agy_login_file(account_id), raw)
+    m = read_json(marker(AGY, account_id)) or {"tool": AGY, "created": time.time()}
+    m.update({"signedIn": True, "email": who["email"], "method": who["method"]})
+    write_private(marker(AGY, account_id), json.dumps(m) + "\n")
+
+
+def agy_sync(save_new=True):
+    """Which saved account agy is signed in to now: its saved copy is refreshed (agy renews
+    tokens), and a login not saved yet is saved as a new account. (id or None, identity)."""
+    raw = agy_read()
+    who = agy_identity(raw)
+    if not who:
+        return None, None
+    for account_id in account_ids(AGY):
+        if agy_same(who, agy_identity(agy_saved(account_id))):
+            if agy_saved(account_id) != raw:
+                agy_store(account_id, raw, who)
+            return account_id, who
+    if not save_new:
+        return None, who
+    with Lock():
+        account_id = agy_new_id()
+        agy_store(account_id, raw, who)
+    return account_id, who
+
+
+def agy_usage():
+    """Usage of the account agy is signed in to now (`agy usage`: no model turn, nothing billed)."""
+    try:
+        r = subprocess.run(["agy", "usage", "--json"], capture_output=True, text=True, timeout=30,
+                           env=agy_env(), stdin=subprocess.DEVNULL)
+        data = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"status": "error", "error": "Usage unavailable"}
+    if data.get("status") != "SUCCESS" or data.get("num_turns") or data.get("conversation_id"):
+        return {"status": "error", "error": "Usage unavailable"}
+    groups = ((data.get("command") or {}).get("data") or {}).get("groups") or []
+    gemini = [g for g in groups if re.match(r"(?i)^gemini", g.get("name", ""))
+              or any(re.match(r"^gemini(-|$)", b.get("id", "")) for b in g.get("buckets") or [])]
+    windows = {}
+    for g in gemini or groups:
+        for b in g.get("buckets") or []:
+            if b.get("disabled") or b.get("window") not in ("5h", "weekly"):
+                continue
+            frac = b.get("remaining_fraction")
+            if not isinstance(frac, (int, float)):
+                continue
+            pct = max(0, min(100, round((1 - frac) * 100)))
+            resets = epoch_seconds(b.get("reset_time"))
+            w = {"pct": pct, "resets": resets if resets and resets > 86400 else None,
+                 "minutes": 300 if b["window"] == "5h" else 10080}
+            key = "session" if b["window"] == "5h" else "week"
+            if key not in windows or pct > windows[key]["pct"]:
+                windows[key] = w
+    if not windows:
+        return {"status": "error", "error": "Usage unavailable"}
+    return {"plan": "", "status": "ok", "session": windows.get("session"), "week": windows.get("week")}
+
+
+def agy_refresh_usage():
+    """Usage for the account agy uses now; the others keep their last reading."""
+    current, who = agy_sync()
+    if not current:
+        return {}
+    report = agy_usage()
+    report["at"] = time.time()
+    reports = {f"{AGY}:{current}": report}
+    store_usage(reports)
+    return reports
+
+
+def agy_rows(s, cache):
+    current, _ = agy_sync()
+    rows = []
+    for account_id in account_ids(AGY):
+        raw = agy_saved(account_id)
+        who = agy_identity(raw) if raw else None
+        if not who and abandoned(AGY, account_id):
+            shutil.rmtree(os.path.join(ROOT, AGY, account_id), ignore_errors=True)
+            continue
+        key = f"{AGY}:{account_id}"
+        rows.append({"id": account_id, "default": False, "selected": account_id == current,
+                     "identity": {k: who[k] for k in ("email", "org", "orgId")} if who else None,
+                     "name": s["names"].get(key, ""), "paused": False, "cooldown": None,
+                     "usage": cache.get(key), "signinExpires": None, "shared": True})
+    return rows
+
+
+def agy_cmd_login(account_id):
+    path = os.path.join(ROOT, AGY, account_id)
+    if not ID_RE.match(account_id or "") or not os.path.isdir(path):
+        fail(f"no such antigravity account: {account_id}", 64)
+    real = which("agy")
+    if not real:
+        fail("can't find agy on PATH", 127)
+    before_id, _ = agy_sync()
+    before = agy_read()
+    print("Adding an Antigravity account.\n\n"
+          "agy keeps one login on this Mac. Your current one is saved, and agy is signed out now:\n"
+          "sign in with the other Google account in the browser, then quit agy (Ctrl+C twice).\n", flush=True)
+
+    def closed(signum, _frame):
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, closed)
+    agy_signout()
+    code, child = 1, None
+    try:
+        child = subprocess.Popen([real], env=agy_env(), cwd=HOME)
+        code = child.wait()
+    except SystemExit:
+        pass
+    finally:
+        if child and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        raw = agy_read()
+        who = agy_identity(raw)
+        same = next((i for i in account_ids(AGY) if i != account_id and agy_same(who, agy_identity(agy_saved(i)))), None)
+        if who and not same:
+            agy_store(account_id, raw, who)
+            print(f"\nSigned in as {who['email']}. agy uses it now. You can close this tab.")
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+            if who:
+                print(f"\n{who['email']} was already saved. agy uses it now. You can close this tab.")
+            else:
+                if before:
+                    agy_write(before)
+                print("\nNot signed in. Nothing was added" + (", and your previous login is back." if before else "."))
+    return code
+
+
+def agy_cmd_use(account_id):
+    account_dir(AGY, account_id)
+    raw = agy_saved(account_id)
+    if not raw:
+        fail("that account isn't signed in yet", 65)
+    with Lock():
+        before, _ = agy_sync()
+        agy_write(raw)
+    out({"selected": account_id, "previous": before})
+
+
+def agy_cmd_remove(account_id):
+    account_dir(AGY, account_id)
+    current, _ = agy_sync(save_new=False)
+    if current == account_id:
+        fail("agy is signed in to this account now: use another one first", 65)
+    with Lock():
+        s = settings()
+        s["names"].pop(f"{AGY}:{account_id}", None)
+        save_settings(s)
+        shutil.rmtree(os.path.join(ROOT, AGY, account_id))
+    out({"removed": account_id})
+
+
 def cmd_list():
     s, st, cache = settings(), state(), usage_cache()
     accounts = {}
@@ -893,6 +1183,7 @@ def cmd_list():
                          "cooldown": st["cooldowns"].get(key) if st["cooldowns"].get(key, 0) > time.time() else None,
                          "usage": cache.get(key), "signinExpires": signin_expires(tool, account)})
         accounts[tool] = rows
+    accounts[AGY] = agy_rows(s, cache)
     out({"settings": {k: s[k] for k in ("autoSwitch", "threshold", "retryLimited", "handoff", "onSwitch", "showLeft")},
          "accounts": accounts})
 
@@ -1113,7 +1404,9 @@ def cmd_usage(tool, account_id):
 
 
 def cmd_refresh():
-    out(refresh_usage([(t, i) for t in TOOLS for i in ["default"] + account_ids(t)]))
+    reports = refresh_usage([(t, i) for t in TOOLS for i in ["default"] + account_ids(t)])
+    reports.update(agy_refresh_usage())
+    out(reports)
 
 
 def public_pane(p):
@@ -1264,16 +1557,28 @@ def main(argv):
     n = len(rest)
     if cmd == "list" and n == 0:
         cmd_list()
+    elif cmd == "new" and n == 1 and rest[0] == AGY:
+        out({"id": agy_new_id(), "path": ""})
     elif cmd == "new" and n == 1:
         cmd_new(tool_arg(rest[0]))
+    elif cmd == "login" and n == 2 and rest[0] == AGY:
+        return agy_cmd_login(rest[1])
     elif cmd == "login" and n == 2:
         return cmd_login(tool_arg(rest[0]), rest[1])
+    elif cmd == "use" and n == 2 and rest[0] == AGY:
+        agy_cmd_use(rest[1])
     elif cmd == "use" and n == 2:
         cmd_use(tool_arg(rest[0]), rest[1])
+    elif cmd == "remove" and n == 2 and rest[0] == AGY:
+        agy_cmd_remove(rest[1])
     elif cmd == "remove" and n == 2:
         cmd_remove(tool_arg(rest[0]), rest[1])
+    elif cmd == "usage" and n == 2 and rest[0] == AGY:
+        account_dir(AGY, rest[1])
+        current, _ = agy_sync()
+        out(agy_refresh_usage().get(f"{AGY}:{rest[1]}") if current == rest[1] else usage_cache().get(f"{AGY}:{rest[1]}"))
     elif cmd == "name" and n == 3:
-        cmd_name(tool_arg(rest[0]), rest[1], rest[2])
+        cmd_name(tool_arg(rest[0], agy=True), rest[1], rest[2])
     elif cmd == "pause" and n == 3 and rest[2] in ("on", "off"):
         cmd_pause(tool_arg(rest[0]), rest[1], rest[2])
     elif cmd == "order" and n == 3 and rest[2] in ("up", "down"):

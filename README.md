@@ -4,10 +4,11 @@ My Herdr setup in one install:
 
 - **Git graph**: a commit graph of the repository you're in, with branch, merge,
   rebase and push from its menus.
-- **Accounts**: several Claude Code and Codex logins, with their usage in the top
-  bar; pick one and `claude` / `codex` use it, or let it switch when one hits its limit.
-- **Bots**: bots that do a job for you with Claude Code or Codex, in a chat, on a
-  schedule or when something happens on GitHub, and remember what they learn.
+- **Accounts**: several Claude Code, Codex and Antigravity logins, with their usage in
+  the top bar; pick one and `claude` / `codex` / `agy` use it, or let Claude and Codex
+  switch when one hits its limit.
+- **Bots**: bots that do a job for you with Claude Code, Codex or Antigravity, in a
+  chat, on a schedule or when something happens on GitHub, and remember what they learn.
 
 All three get a button in the top bar, beside Files and Changes.
 
@@ -46,9 +47,9 @@ To update, pull and install again: `git pull && ./install.sh`.
 | | Name | What it is | Needs |
 |---|---|---|---|
 | Mod | `git-graph` | A commit graph of the focused terminal's repository, with branch, merge, rebase and push from menus. A **Git** button in the top bar (⌘G). Also at [herdr-git-graph](https://github.com/rabeeh-ta/herdr-git-graph) | `git` |
-| Mod | `bots` | Bots that do a job for you with Claude Code or Codex: in a chat, on a schedule, or when something happens on GitHub. Each has a memory, and reports back in a panel. A **Bots** button in the top bar (⌘⇧B). See [`mods/bots/README.md`](mods/bots/README.md) | Node.js; Claude Code or Codex signed in; `gh` signed in for GitHub automations |
-| Mod | `harness-accounts` | The Accounts panel: add, pick and watch the usage of several Claude Code and Codex logins | its program, below |
-| Program | `harness-accounts` | What does the switching, in `~/.config/harness-accounts/bin`: `harness-accounts` (Python) and `ha-wrap`, linked there as `claude` and `codex`. With that folder first on PATH, `claude` and `codex` start the real programs on the picked account. Your accounts live next to it, in `~/.config/harness-accounts`, and are never in this repository | `python3` (macOS has it), `zsh` |
+| Mod | `bots` | Bots that do a job for you with Claude Code, Codex or Antigravity: in a chat, on a schedule, or when something happens on GitHub. Each has a memory, and reports back in a panel. A **Bots** button in the top bar (⌘⇧B). See [`mods/bots/README.md`](mods/bots/README.md) | Node.js; Claude Code, Codex or Antigravity (`agy`) signed in; `gh` signed in for GitHub automations |
+| Mod | `harness-accounts` | The Accounts panel: add, pick and watch the usage of several Claude Code, Codex and Antigravity logins | its program, below |
+| Program | `harness-accounts` | What does the switching, in `~/.config/harness-accounts/bin`: `harness-accounts` (Python) and `ha-wrap`, linked there as `claude` and `codex`. With that folder first on PATH, `claude` and `codex` start the real programs on the picked account. Antigravity is different: `agy` keeps one login per Mac (in the Keychain), so its accounts are saved copies of that login and picking one writes it back for new `agy` sessions; the login `agy` has now is added on its own. Your accounts live next to it, in `~/.config/harness-accounts`, and are never in this repository | `python3` (macOS has it), `zsh` |
 | Mod | `tabs-graph` | Herdr's tab bar (cloned from 0.1.10) with the Accounts, Git and Bots buttons. Accounts shows only when its program is installed | |
 | Layout | `main-graph` | Herdr's `main` layout (cloned from 0.1.10) with the panels above and the Bots button after Git | the four mods |
 | Keys | `layout:main-graph` | ⌘G opens the Git panel, ⌘⇧B the Bots panel, in that layout only | |
@@ -92,12 +93,13 @@ you haven't. Then:
    then `herdr-app status` (its `errors` should be empty).
 7. **Check what the mods need** and tell the person what's missing, without
    installing anything yourself:
-   - bots: `node --version` (any recent Node), `claude --version` or
-     `codex --version`, and for GitHub automations `gh auth status`.
+   - bots: `node --version` (any recent Node), `claude --version`,
+     `codex --version` or `agy --version`, and for GitHub automations `gh auth status`.
    - git-graph: `git --version`.
    - harness-accounts: `~/.config/harness-accounts/bin/harness-accounts doctor`
      says whether `claude` and `codex` go through it in zsh (true once a new
-     terminal has the shell line).
+     terminal has the shell line). Antigravity needs no shell line: it switches
+     agy's own login.
 8. **Show it**: `herdr-app do layout.switch '{"name":"main-graph"}'`, then tell
    the person where the new buttons are (Accounts, Git and Bots, at the right of
    the top bar), that agents already running keep their account until restarted,

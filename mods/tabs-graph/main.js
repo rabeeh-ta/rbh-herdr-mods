@@ -105,7 +105,7 @@ export default class Tabs extends View {
     const accountsUsage = (t) => {
       const u = shared("harness-accounts.summary");
       if (!u) return [];
-      return [["claude", "icons/claude.svg"], ["codex", "icons/codex.svg"]].filter(([k]) => u[k] != null).map(([k, src]) => {
+      return [["claude", "icons/claude.svg"], ["codex", "icons/codex.svg"], ["antigravity", "icons/antigravity.svg"]].filter(([k]) => u[k] != null).map(([k, src]) => {
         const n = u.left ? 100 - u[k] : u[k];
         return h_flex().gap(3).items_center().pl(3).child(image(src).size(11))
           .child(div().text_size(11).text_color(u[k] >= 90 ? t.ansi1 : u[k] >= 80 ? t.ansi3 : t.muted).child(`${n}%`));

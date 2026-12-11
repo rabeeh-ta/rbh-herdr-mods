@@ -15,11 +15,11 @@ import { whenLabel, menuItems } from "./dialogs.js";
 
 const TABS = [["home", "Home"], ["automations", "Automations"], ["memory", "Memory"], ["settings", "Settings"]];
 const PERMISSION = {
-  ask: "Asks you before commands and edits. Background runs can't ask, so they skip anything that needs approval.",
-  auto: "Routine actions go ahead and risky ones are refused (Claude's auto mode, Codex's automatic review).",
+  ask: "Asks you before commands and edits. Background runs can't ask, so they skip anything that needs approval (on Antigravity: shell commands).",
+  auto: "Routine actions go ahead and risky ones are refused (each agent's own auto mode).",
   full: "No approvals and no sandbox, in chats and in runs. Only for a bot you'd trust at your keyboard.",
 };
-const EFFORT = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max", ultra: "Ultra" };
+const EFFORT = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max", ultra: "Ultra" };
 const UPKEEP = {
   nightly: "Each night after new work, it merges duplicates and archives stale lines. Lines you wrote are never changed.",
   weekly: "Once a week, it merges duplicates and archives stale lines. Lines you wrote are never changed.",
@@ -159,7 +159,8 @@ export class Panel {
     const named = (id) => cat.models.find((m) => m.id === id)?.name ?? id;
     const def = cat.default ?? {};
     const models = [
-      { value: null, label: "Default", about: b.agent === "codex" && def.model ? `${named(def.model)}, from your Codex settings` : "Your account's default" },
+      { value: null, label: "Default", about: b.agent === "codex" && def.model ? `${named(def.model)}, from your Codex settings`
+        : b.agent === "antigravity" && def.label ? `${def.label}, from your Antigravity settings` : "Your account's default" },
       ...cat.models.map((m) => ({ value: m.id, label: m.name, about: m.about })),
       ...(b.model && !cat.models.some((m) => m.id === b.model) && !cat.loading ? [{ value: b.model, label: b.model, about: "Set by name" }] : []),
     ];
@@ -173,7 +174,9 @@ export class Panel {
     const rows = [settingRow(t, "Model", "For its chats and background runs.", dropdown(t, "model", models, b.model ?? null, { ...pick("model"), fallback: cat.loading ? "…" : "Default" }))];
     if (efforts?.length) {
       rows.push(settingRow(t, "Effort", "How hard it thinks. Higher is slower and uses more of your plan.",
-        dropdown(t, "effort", [{ value: null, label: "Default", about: b.agent === "codex" && def.effort && !b.model ? `${EFFORT[def.effort] ?? def.effort}, from your Codex settings` : "The model's own default" },
+        dropdown(t, "effort", [{ value: null, label: "Default", about: b.agent === "codex" && def.effort && !b.model ? `${EFFORT[def.effort] ?? def.effort}, from your Codex settings`
+          : b.agent === "antigravity" && !b.model && def.effort ? `${EFFORT[def.effort] ?? def.effort}, from your Antigravity settings`
+          : (() => { const d = cat.models.find((m) => m.id === b.model)?.defaultEffort; return d ? `${EFFORT[d] ?? d}, the model's default` : "The model's own default"; })() },
           ...efforts.map((e) => ({ value: e, label: EFFORT[e] ?? e }))], b.effort ?? null, pick("effort"))));
     }
     return rows;
@@ -297,7 +300,7 @@ export class Panel {
         .child(div().size(44).rounded(12).bg(t.surface).border_1().border_color(t.border).flex().items_center().justify_center().child(icon(ICONS.bot, 20, t.muted)))
         .child(div().pt(4).text_size(14).font_semibold().child("No bots yet"))
         .child(div().text_size(12.5).line_height("18px").text_color(t.muted).text_center()
-          .child("A bot does a job for you with Claude Code or Codex: when you ask, on a schedule, or when something happens on GitHub. It reports back here and remembers what it learns."))
+          .child("A bot does a job for you with Claude Code, Codex or Antigravity: when you ask, on a schedule, or when something happens on GitHub. It reports back here and remembers what it learns."))
         .child(div().pt(6).child(solidButton(t, "first-bot", "New bot", () => NEW_BOT()))))
       .child(groupHead(t, "Start from a template"))
       .children(tpls.map(([id, emoji, color, text]) => row(t, `tpl-${id}`, () => NEW_BOT(id))
@@ -497,8 +500,8 @@ export class Panel {
         settingRow(t, "Paused", "No automations or memory upkeep while paused. Chats still work.", toggle(t, "paused", b.paused, set("paused", String(!b.paused)))),
       ]),
       group(t, "Runs on", [
-        settingRow(t, "Agent", "Uses your Claude Code or Codex sign-in on this Mac. Switching resets model and effort.",
-          segmented(t, "agent", [["claude", "Claude Code"], ["codex", "Codex"]], b.agent, (v, cx) => { if (v !== b.agent) { this.loadCatalog(cx, v); set("agent", v)(cx); } })),
+        settingRow(t, "Agent", "Uses its sign-in on this Mac. Switching resets model and effort.",
+          segmented(t, "agent", [["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"]], b.agent, (v, cx) => { if (v !== b.agent) { this.loadCatalog(cx, v); set("agent", v)(cx); } })),
         ...this.modelRows(t, b),
         settingRow(t, "Permissions", PERMISSION[b.permission], segmented(t, "perm", [["ask", "Ask"], ["auto", "Auto"], ["full", "Full"]], b.permission, (v, cx) => set("permission", v)(cx))),
       ]),
@@ -608,7 +611,7 @@ export class Panel {
 
 // What a run did, step by step, from its log: what it said and the tools it used.
 function steps(log, agent) {
-  const out = [];
+  const out = [], said = new Map();
   for (const line of log.split("\n")) {
     if (!line.startsWith("{")) continue;
     let e; try { e = JSON.parse(line); } catch { continue; }
@@ -628,6 +631,16 @@ function steps(log, agent) {
       else if (it.type === "file_change") out.push({ kind: "Edit", text: (it.changes ?? []).map((c) => c.path).join(", ") });
       else if (it.type === "web_search") out.push({ kind: "Search", text: it.query });
       else if (it.type === "mcp_tool_call") out.push({ kind: "Tool", text: `${it.server}.${it.tool}` });
+    }
+    if (agent === "antigravity" && e.step_update?.state === "DONE") {
+      const st = e.step_update;
+      if (st.step_type === "tool") {
+        const p = st.tool_info?.parameters ?? {};
+        out.push({ kind: st.tool_name ?? "Tool", text: p.CommandLine ?? p.AbsolutePath ?? p.TargetFile ?? p.Query ?? p.Url ?? Object.values(p).find((v) => typeof v === "string") ?? "" });
+      }
+      if (st.step_type === "agent_response") { const t = (said.get(st.step_index) ?? "") + (st.text_delta ?? ""); if (t.trim()) out.push({ kind: "says", text: t.trim() }); }
+    } else if (agent === "antigravity" && e.step_update?.step_type === "agent_response" && e.step_update.text_delta) {
+      said.set(e.step_update.step_index, (said.get(e.step_update.step_index) ?? "") + e.step_update.text_delta);
     }
   }
   return out;

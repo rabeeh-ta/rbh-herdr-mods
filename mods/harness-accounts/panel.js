@@ -339,7 +339,12 @@ export class Panel {
     return v_flex().w_full()
       .child(heading(t, [icon(ICONS[tool], 14), div().flex_1().child(NAME[tool]),
         iconButton(t, `add-${tool}`, ICONS.plus, (cx) => this.add(cx, tool), Boolean(this.busy))]))
-      .child(card(t, this.data.accounts[tool].map((r) => this.accountRow(t, tool, r))));
+      .child(card(t, this.data.accounts[tool].map((r) => this.accountRow(t, tool, r))))
+      // agy has one login per Mac: say what Use does, since it isn't what it does for the others.
+      .when(tool === "antigravity", (el) => el.child(div().pt(7).px(2).text_size(12).line_height("17px").text_color(t.dim)
+        .child(this.data.accounts[tool].length
+          ? "agy keeps one login on this Mac: using an account switches it for new agy sessions. Running ones keep theirs. Not part of automatic switching."
+          : "Sign in to agy in a terminal and it shows here. + adds another Google account.")));
   }
 
   automation(t) {

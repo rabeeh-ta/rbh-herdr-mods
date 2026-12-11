@@ -6,7 +6,7 @@ import { exec, home, setShared, shared } from "herdr";
 // as its Settings (frame/settings), menu and confirm dialog draw them; icons are Herdr's
 // shipped Lucide set (mods/workspace-chrome, frame/settings) plus two of ours.
 
-export const TOOLS = [["claude", "Claude"], ["codex", "Codex"]];
+export const TOOLS = [["claude", "Claude"], ["codex", "Codex"], ["antigravity", "Antigravity"]];
 export const NAME = Object.fromEntries(TOOLS);
 export const REV = "harness-accounts.rev";        // bumped after any change; the panel reloads
 export const SUMMARY = "harness-accounts.summary"; // the top bar's usage chip
@@ -14,7 +14,7 @@ export const USE = "harness-accounts.use";         // the menu's Use, done by th
 
 const CHROME = (n) => `mods/workspace-chrome/${n}.svg`;
 export const ICONS = {
-  claude: "icons/claude.svg", codex: "icons/codex.svg",
+  claude: "icons/claude.svg", codex: "icons/codex.svg", antigravity: "icons/antigravity.svg",
   plus: CHROME("plus"), check: CHROME("check"), x: CHROME("x"), rename: CHROME("square-pen"),
   terminal: CHROME("terminal"), use: CHROME("circle-check"), pause: CHROME("pin-off"), resume: CHROME("pin"),
   down: CHROME("chevron-down"), up: "mods/harness-accounts/icons/chevron-up.svg",
