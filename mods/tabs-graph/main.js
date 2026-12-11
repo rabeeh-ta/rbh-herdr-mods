@@ -94,12 +94,15 @@ export default class Tabs extends View {
     const panel = find(root, "panel"), body = find(root, "panel-body");
     const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]), ...(this.accounts ? ["accounts"] : []), "graph", "bots"];
     this.syncPanel(space, panel, body, enabled);
-    const panelButton = (id, label, icon, extra = []) => {
+    // With `extra` and `compact`, the button is only that (its name a tooltip): Accounts is its usage.
+    const panelButton = (id, label, icon, extra = [], compact = false) => {
       const on = panel && !panel.hidden && body?.active === id;
-      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
+      const bare = compact && extra.length > 0;
+      return h_flex().id(`panel-${id}`).h(26).px(8).gap(bare ? 7 : 5).flex_none().items_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click(() => this.togglePanel(id)).child(svg(icon).size(14)).child(label).children(extra);
+        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop).when(bare, el => el.tooltip(label))
+        .on_click(() => this.togglePanel(id))
+        .when(!bare, el => el.child(svg(icon).size(14)).child(label)).children(extra);
     };
     // harness-accounts: the in-use account's tightest window per agent, as Orca's status-bar chips.
     const accountsUsage = (t) => {
@@ -107,7 +110,7 @@ export default class Tabs extends View {
       if (!u) return [];
       return [["claude", "icons/claude.svg"], ["codex", "icons/codex.svg"], ["antigravity", "icons/antigravity.svg"]].filter(([k]) => u[k] != null).map(([k, src]) => {
         const n = u.left ? 100 - u[k] : u[k];
-        return h_flex().gap(3).items_center().pl(3).child(image(src).size(11))
+        return h_flex().gap(3).items_center().child(image(src).size(12))
           .child(div().text_size(11).text_color(u[k] >= 90 ? t.ansi1 : u[k] >= 80 ? t.ansi3 : t.muted).child(`${n}%`));
       });
     };
@@ -119,7 +122,7 @@ export default class Tabs extends View {
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
       .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-      .when(this.accounts, el => el.child(panelButton("accounts", "Accounts", "mods/harness-accounts/icons/users.svg", accountsUsage(t))))
+      .when(this.accounts, el => el.child(panelButton("accounts", "Accounts", "mods/harness-accounts/icons/users.svg", accountsUsage(t), true)))
       .child(panelButton("graph", "Git", "mods/git-graph/icons/graph.svg"))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
