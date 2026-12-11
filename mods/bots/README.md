@@ -38,11 +38,14 @@ works when you chat with it, on a schedule, or when something happens on GitHub,
 | `memory/journal/YYYY-MM.md` | One line per finished item or run, written by the engine, not the model. |
 | `items.json` | Its work: in-progress, waiting, needs-you (with a question and quick replies), done. |
 | `automations.json` | Schedules (daily, weekdays, weekly, every, once, cron) and GitHub events. |
-| `runs/` | Each background run: what it was asked, its log, its result. |
+| `runs/` | Each background run: what it was asked, its log, its result. A run is stopped after 90 minutes (upkeep after 15). |
+| `inbox.json` | Answers and worker reports that came in during a run. Each starts as a run of its own when that run ends. |
 | `AGENTS.md`, `CLAUDE.md` | The rules written before each chat or run. |
 
 The folder is a git repository that tracks only SOUL.md, MEMORY.md and memory/. Memory upkeep commits before and after
-it changes anything, and "Undo" restores the earlier version.
+it changes anything. "Undo" reverts that tidy's own commit, so what the bot learned since stays; if it has since changed
+the same lines, nothing is undone. A tidy works from line numbers, so if a chat changes MEMORY.md while it runs, it
+changes nothing and tries again next time.
 
 ## Memory upkeep
 

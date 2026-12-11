@@ -144,6 +144,7 @@ class Lock:
         self.path, self.wait, self.fd = os.path.join(ROOT, f".{name}"), wait, None
 
     def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
         self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.wait else fcntl.LOCK_NB))
@@ -920,9 +921,11 @@ def agy_uses_file():
     return r.returncode != 0 and os.path.exists(AGY_FILE)
 
 
-def agy_write(raw):
-    """Make `raw` agy's login, where agy keeps it, and check it reads back."""
-    if agy_uses_file():
+def agy_write(raw, use_file=None):
+    """Make `raw` agy's login, where agy keeps it (or `use_file` says), and check it reads back."""
+    if use_file is None:
+        use_file = agy_uses_file()
+    if use_file:
         write_private(AGY_FILE, raw)
     else:
         if len(raw) > 4000 or "\n" in raw or '"' in raw:
@@ -964,10 +967,13 @@ def agy_identity(raw):
     email = claims.get("email") if claims.get("email_verified") is True else None
     email = email or d.get("id_token_email")
     if not email and token.get("access_token"):
-        status, body = curl_json("https://openidconnect.googleapis.com/v1/userinfo",
-                                 {"Authorization": f"Bearer {token['access_token']}"})
-        if status == 200:
-            email = (json.loads(body) or {}).get("email")
+        try:
+            status, body = curl_json("https://openidconnect.googleapis.com/v1/userinfo",
+                                     {"Authorization": f"Bearer {token['access_token']}"})
+            if status == 200:
+                email = (json.loads(body) or {}).get("email")
+        except Exception:
+            pass
     return {"email": email or "Google account", "org": "", "orgId": "",
             "method": d.get("auth_method") or "", "refresh": token.get("refresh_token") or ""}
 
@@ -1015,17 +1021,26 @@ def agy_sync(save_new=True):
     who = agy_identity(raw)
     if not who:
         return None, None
-    for account_id in account_ids(AGY):
-        if agy_same(who, agy_identity(agy_saved(account_id))):
-            if agy_saved(account_id) != raw:
-                agy_store(account_id, raw, who)
-            return account_id, who
-    if not save_new:
+
+    def match():
+        for account_id in account_ids(AGY):
+            saved = agy_saved(account_id)
+            if saved and (saved == raw or agy_same(who, agy_identity(saved))):
+                return account_id
+        return None
+    found = match()
+    if found:
+        if agy_saved(found) != raw:
+            agy_store(found, raw, who)
+        return found, who
+    if not save_new or (not who["refresh"] and who["email"] == "Google account"):
         return None, who
     with Lock():
-        account_id = agy_new_id()
-        agy_store(account_id, raw, who)
-    return account_id, who
+        found = match()  # another process may have saved it meanwhile
+        if not found:
+            found = agy_new_id()
+            agy_store(found, raw, who)
+    return found, who
 
 
 def agy_usage():
@@ -1034,17 +1049,24 @@ def agy_usage():
         r = subprocess.run(["agy", "usage", "--json"], capture_output=True, text=True, timeout=30,
                            env=agy_env(), stdin=subprocess.DEVNULL)
         data = json.loads(r.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return agy_parse_usage(data)
+    except Exception:
+        return {"status": "error", "error": "Usage unavailable"}
+
+
+def agy_parse_usage(data):
+    if not isinstance(data, dict):
         return {"status": "error", "error": "Usage unavailable"}
     if data.get("status") != "SUCCESS" or data.get("num_turns") or data.get("conversation_id"):
         return {"status": "error", "error": "Usage unavailable"}
     groups = ((data.get("command") or {}).get("data") or {}).get("groups") or []
-    gemini = [g for g in groups if re.match(r"(?i)^gemini", g.get("name", ""))
-              or any(re.match(r"^gemini(-|$)", b.get("id", "")) for b in g.get("buckets") or [])]
+    groups = [g for g in groups if isinstance(g, dict)]
+    gemini = [g for g in groups if re.match(r"(?i)^gemini", str(g.get("name") or ""))
+              or any(isinstance(b, dict) and re.match(r"^gemini(-|$)", str(b.get("id") or "")) for b in g.get("buckets") or [])]
     windows = {}
     for g in gemini or groups:
         for b in g.get("buckets") or []:
-            if b.get("disabled") or b.get("window") not in ("5h", "weekly"):
+            if not isinstance(b, dict) or b.get("disabled") or b.get("window") not in ("5h", "weekly"):
                 continue
             frac = b.get("remaining_fraction")
             if not isinstance(frac, (int, float)):
@@ -1105,16 +1127,20 @@ def agy_cmd_login(account_id):
 
     def closed(signum, _frame):
         raise SystemExit(128 + signum)
+    used_file = agy_uses_file()
+    code, child = 1, None
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, closed)
-    agy_signout()
-    code, child = 1, None
     try:
+        agy_signout()
         child = subprocess.Popen([real], env=agy_env(), cwd=HOME)
         code = child.wait()
     except SystemExit:
         pass
     finally:
+        # Closing the tab sends more than one signal: nothing may stop the restore below.
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
         if child and child.poll() is None:
             child.terminate()
             try:
@@ -1133,7 +1159,7 @@ def agy_cmd_login(account_id):
                 print(f"\n{who['email']} was already saved. agy uses it now. You can close this tab.")
             else:
                 if before:
-                    agy_write(before)
+                    agy_write(before, use_file=used_file)
                 print("\nNot signed in. Nothing was added" + (", and your previous login is back." if before else "."))
     return code
 
@@ -1143,8 +1169,8 @@ def agy_cmd_use(account_id):
     raw = agy_saved(account_id)
     if not raw:
         fail("that account isn't signed in yet", 65)
+    before, _ = agy_sync()  # takes the lock itself when it saves a new login
     with Lock():
-        before, _ = agy_sync()
         agy_write(raw)
     out({"selected": account_id, "previous": before})
 
@@ -1247,6 +1273,8 @@ def cmd_login(tool, account_id):
         child = subprocess.Popen(args, env=env)
         code = child.wait()
     finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
         if child and child.poll() is None:
             child.terminate()
             try:

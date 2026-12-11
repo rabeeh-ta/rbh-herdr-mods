@@ -14,6 +14,8 @@ for m in mods/*/; do [ -d "$m" ] && names="$names $(basename "$m")"; done
 for l in layouts/*.json; do [ -e "$l" ] && names="$names $(basename "$l" .json)"; done
 
 for n in $(echo $names | tr ' ' '\n' | sort -u); do
+  # A name is one folder or file: never ".", ".." or a path.
+  case "$n" in .|..|*/*|-*|"") echo "skip    $n (not a name)"; continue ;; esac
   found=
   if [ -d "$H/mods/$n" ]; then
     rsync -a --delete --exclude gpui-kit.d.ts --exclude jsconfig.json --exclude .DS_Store "$H/mods/$n/" "mods/$n/"

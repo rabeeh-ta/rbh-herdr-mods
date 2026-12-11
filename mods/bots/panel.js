@@ -127,7 +127,7 @@ export class Panel {
   answer(cx, b, item, text) {
     this.act(cx, `answer:${b.id}:${item.n}`, () => cli(["item", "answer", String(item.n), "--bot", b.id, "--text", text]), (r) => {
       notify({ title: `Sent to ${b.name}`, level: "success", timeout: 4000,
-        body: r?.delivered === "chat" ? "In its open chat." : r?.delivered === "later" ? "It's busy now; it reads your answer on its next run." : "It picks it up now, in the background." });
+        body: r?.delivered === "chat" ? "In its open chat." : r?.delivered === "later" ? "It's in a run now; it gets your answer as soon as that ends." : "It picks it up now, in the background." });
     });
   }
 
@@ -171,7 +171,7 @@ export class Panel {
       close: (cx) => { if (this.picking === key) { this.picking = null; cx.notify(); } },
       pick: (v, cx) => { this.picking = null; if (v !== (b[key] ?? null)) this.act(cx, key, () => cli(["set", key, v ?? "", "--bot", b.id])); else cx.notify(); },
     });
-    const rows = [settingRow(t, "Model", "For its chats and background runs.", dropdown(t, "model", models, b.model ?? null, { ...pick("model"), fallback: cat.loading ? "…" : "Default" }))];
+    const rows = [settingRow(t, "Model", "For its chats and background runs.", dropdown(t, "model", models, b.model ?? null, { ...pick("model"), fallback: cat.loading ? "Loading…" : "Default" }))];
     if (efforts?.length) {
       rows.push(settingRow(t, "Effort", "How hard it thinks. Higher is slower and uses more of your plan.",
         dropdown(t, "effort", [{ value: null, label: "Default", about: b.agent === "codex" && def.effort && !b.model ? `${EFFORT[def.effort] ?? def.effort}, from your Codex settings`

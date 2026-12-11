@@ -255,6 +255,12 @@ export class NewBot {
 
 // ---- add or edit an automation ---------------------------------------------------------------------
 
+// "2026-12-14 15:00" in local time: what the engine reads back as local time.
+function localStamp(t) {
+  const d = new Date(t), p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 export class AutomationDialog {
   init(cx) {
     const a = props().auto;
@@ -264,13 +270,15 @@ export class AutomationDialog {
     this.kind = tr.kind === "github" ? "weekdays" : tr.kind;
     this.days = new Set(tr.days ?? [1]);
     this.hours = tr.kind === "every" ? Math.max(1, Math.round(tr.ms / 3600e3)) : 4;
+    // An interval set in minutes (from a chat: "every 30m") stays as it is unless the stepper moves.
+    this.everyMs = tr.kind === "every" ? tr.ms : null; this.hours0 = this.hours;
     this.event = tr.event ?? "review-requested";
     this.busy = false; this.error = null; this.focused = "name";
     const state = (key, opts, Kind = InputState) => { const s = Kind.new(opts); watchFocus(s, this, key); return s; };
     this.name = state("name", { value: a?.name ?? "", placeholder: "Morning digest" });
     this.prompt = state("prompt", { value: a?.prompt ?? "", placeholder: "What to do each time, as you'd ask it in a chat.", rows: 5 }, TextareaState);
     this.at = state("at", { value: typeof tr.at === "string" ? tr.at : "09:00", placeholder: "09:00" });
-    this.once = state("once", { value: tr.kind === "once" ? new Date(tr.at).toISOString().slice(0, 16).replace("T", " ") : "", placeholder: "in 2h, or 2026-12-14 15:00" });
+    this.once = state("once", { value: tr.kind === "once" ? localStamp(tr.at) : "", placeholder: "in 2h, or 2026-12-14 15:00" });
     this.cron = state("cron", { value: tr.cron ?? "", placeholder: "0 9 * * 1-5" });
     this.repo = state("repo", { value: tr.repo ?? "", placeholder: "owner/name" });
     this.name.on("submit", (_e, cx) => this.save(cx));
@@ -288,7 +296,7 @@ export class AutomationDialog {
       case "daily": return ["--daily", at];
       case "weekdays": return ["--weekdays", at];
       case "weekly": return ["--weekly", [...this.days].sort().map((d) => DAY[d].toLowerCase()).join(",") || "mon", "--at", at];
-      case "every": return ["--every", `${this.hours}h`];
+      case "every": return ["--every", this.everyMs && this.hours === this.hours0 && this.everyMs % 3600e3 ? `${Math.round(this.everyMs / 60000)}m` : `${this.hours}h`];
       case "once": return ["--once", this.once.value().trim() || "in 1h"];
       case "cron": return ["--cron", this.cron.value().trim()];
       default: return [];

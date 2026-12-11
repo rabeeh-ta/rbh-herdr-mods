@@ -25,6 +25,7 @@ const VERSION = String(Math.round(fs.statSync(SELF).mtimeMs));
 const APP_HOME = process.env.HERDR_APP_HOME || path.join(HOME, ".config", "herdr-app");
 const MEMORY_CAP = 200;
 const QUIET = "[quiet]";
+const RUN_LIMIT = 90 * 60e3; // a run's longest: then it's stopped and marked failed
 const AGENT_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
 const PERMISSIONS = ["ask", "auto", "full"];
 const COLORS = ["#3b82f6", "#a855f7", "#ec4899", "#ef4444", "#f97316", "#f59e0b", "#22c55e", "#14b8a6", "#0ea5e9", "#64748b"];
@@ -407,10 +408,13 @@ function effortsFor(agent, model) {
 }
 function modelFlags(bot) {
   if (bot.agent === "antigravity") {
-    if (!bot.model) return [];
-    const f = antigravityModels({ cached: true }).find((m) => m.id === bot.model);
+    const models = antigravityModels({ cached: true });
+    // An effort on the default model means that model at that effort.
+    const model = bot.model ?? (bot.effort ? antigravityDefaults(models).model : null);
+    if (!model) return [];
+    const f = models.find((m) => m.id === model);
     const id = f ? f.variants[bot.effort ?? f.defaultEffort ?? ""] ?? f.variants[f.defaultEffort ?? ""] ?? Object.values(f.variants)[0] : bot.model;
-    return ["--model", id];
+    return ["--model", f ? id : model];
   }
   if (bot.agent === "claude") return [...(bot.model ? ["--model", bot.model] : []), ...(bot.effort ? ["--effort", bot.effort] : [])];
   return [...(bot.model ? ["-m", bot.model] : []), ...(bot.effort ? ["-c", `model_reasoning_effort="${bot.effort}"`] : [])];
@@ -422,7 +426,7 @@ function addDirs(bot, flag) { return bot.projects.filter((p) => fs.existsSync(p)
 
 // Antigravity's permissions for a run nobody watches. "ask" can't ask: files can be read and
 // written, shell commands are refused. A tidy only reads. (agy 1.5 --settings, session-only.)
-const AGY_ASK = { toolPermission: "strict", permissions: { allow: ["read_file(*)", "write_file(*)"], ask: [], deny: ["command(*)"] } };
+const AGY_ASK = { toolPermission: "strict", permissions: { allow: ["read_file(*)", "write_file(*)"], ask: [], deny: ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"] } };
 const AGY_READ = { toolPermission: "strict", disableSlashCommands: true,
   permissions: { allow: ["read_file(*)"], ask: [], deny: ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"] } };
 const agyPerm = (bot, headless, tidy) => tidy ? ["--settings", JSON.stringify(AGY_READ)]
@@ -431,8 +435,8 @@ const agyPerm = (bot, headless, tidy) => tidy ? ["--settings", JSON.stringify(AG
   : headless ? ["--settings", JSON.stringify(AGY_ASK)] : [];
 
 // The command for an interactive chat in a Herdr tab.
-function chatArgv(bot, { resume, last } = {}) {
-  const rules = writeRules(bot);
+function chatArgv(bot, { resume, last, rules: withRules = true } = {}) {
+  const rules = withRules ? writeRules(bot) : null;
   // Antigravity reads AGENTS.md in its folder, as Codex does.
   if (bot.agent === "antigravity") {
     return ["agy", ...agyPerm(bot, false), ...addDirs(bot, "--add-dir"), ...modelFlags(bot),
@@ -440,7 +444,7 @@ function chatArgv(bot, { resume, last } = {}) {
   }
   if (bot.agent === "claude") {
     const perm = bot.permission === "full" ? ["--dangerously-skip-permissions"] : bot.permission === "auto" ? ["--permission-mode", "auto"] : [];
-    return ["claude", ...perm, "--append-system-prompt-file", rules, ...addDirs(bot, "--add-dir"),
+    return ["claude", ...perm, ...(rules ? ["--append-system-prompt-file", rules] : []), ...addDirs(bot, "--add-dir"),
       ...modelFlags(bot), ...(resume ? ["--resume", resume] : last ? ["--continue"] : [])];
   }
   const perm = bot.permission === "full" ? ["--dangerously-bypass-approvals-and-sandbox"]
@@ -500,6 +504,7 @@ function startRun(bot, spec) {
     id, bot: bot.id, kind: spec.kind, name: spec.name, automation: spec.automation ?? null, item: spec.item ?? null,
     prompt: spec.prompt, resume: spec.resume ?? null, agent: bot.agent, started: now(), ended: null,
     status: "running", runner: null, pid: null, session: spec.resume ?? null, result: null, error: null, cost: null, quiet: false,
+    snapshot: spec.snapshot ?? null,
   };
   writeJSON(runFile(bot.id, id), rec);
   const child = spawn(process.execPath, [SELF, "_runner", bot.id, id], { detached: true, stdio: "ignore", env: process.env });
@@ -537,7 +542,15 @@ async function runner(botId, runId) {
     return;
   }
   update(file, rec, (r) => { r.pid = child.pid; });
+  const stop = (sig) => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } } };
+  // Stopped before it had a pid: stop it now.
+  if (readJSON(file, {}).cancel) stop("SIGTERM");
+  // A run that never ends would hold the bot for good: no automation, event or upkeep runs meanwhile.
+  const limit = rec.kind === "upkeep" ? 15 * 60e3 : RUN_LIMIT;
+  let timedOut = false;
+  const watchdog = setTimeout(() => { timedOut = true; stop("SIGTERM"); setTimeout(() => stop("SIGKILL"), 10000).unref(); }, limit);
   const code = await new Promise((res) => { child.on("error", () => res(127)); child.on("exit", (c, sig) => res(c ?? (sig ? 143 : 1))); });
+  clearTimeout(watchdog);
   fs.closeSync(fd);
   const parsed = parseRun(bot.agent, readText(log) ?? "", readText(out));
   const cancelled = readJSON(file, {}).cancel;
@@ -545,7 +558,7 @@ async function runner(botId, runId) {
   finish(bot, runId, {
     status: cancelled ? "cancelled" : ok ? "done" : "failed",
     session: parsed.session, result: parsed.result, cost: parsed.cost,
-    error: cancelled ? null : ok ? null : parsed.error || tail(readText(log)) || `${argv[0]} exited with ${code}`,
+    error: cancelled ? null : timedOut ? `took longer than ${Math.round(limit / 60e3)} minutes, so it was stopped` : ok ? null : parsed.error || tail(readText(log)) || `${argv[0]} exited with ${code}`,
   });
 }
 
@@ -593,12 +606,13 @@ function parseAntigravity(text) {
     if (st?.conversation_id) session = st.conversation_id;
     if (st?.step_type === "agent_response" && st.text_delta) parts.set(st.step_index, (parts.get(st.step_index) ?? "") + st.text_delta);
     if (st?.step_type === "agent_response" && st.state === "DONE") said = parts.get(st.step_index) ?? said;
-    if (e.event === "error" || e.error) error = e.error?.message ?? e.message ?? (typeof e.error === "string" ? e.error : "the run failed");
+    if (e.event === "error" || e.error) error = e.error?.message ?? e.message ?? e.error ?? "the run failed";
     if (r && (e.event === "result" || r.status)) {
       if (r.conversation_id) session = r.conversation_id;
       if (r.status === "SUCCESS") result = r.response ?? "";
       else error = r.error?.message ?? r.error ?? r.response ?? `the run ended: ${r.status ?? "unknown"}`;
     }
+    if (error != null && typeof error !== "string") error = JSON.stringify(error);
   }
   if (result == null && !error && said != null) result = said;
   return { session, result: result?.trim() ?? null, error: result != null ? null : error, cost: null };
@@ -606,6 +620,11 @@ function parseAntigravity(text) {
 const parseRun = (agent, log, last) => agent === "claude" ? parseClaude(log) : agent === "antigravity" ? parseAntigravity(log) : parseCodex(log, last);
 
 function finish(bot, runId, fields) {
+  // Deleted while it ran: its folder is in the trash, and nothing may recreate it.
+  if (!fs.existsSync(botFile(bot.id, "bot.json"))) return;
+  try { finishRecord(bot, runId, fields); } finally { try { drainInbox(bot); } catch { /* the daemon's tick tries again */ } }
+}
+function finishRecord(bot, runId, fields) {
   const rec = update(runFile(bot.id, runId), {}, (r) => {
     Object.assign(r, fields, { ended: now() });
     r.quiet = r.status === "done" && String(r.result ?? "").trim().endsWith(QUIET) && String(r.result).trim().length <= QUIET.length + 2;
@@ -923,7 +942,7 @@ function tickBot(bot, log) {
   reconcile(bot);
   if (bot.paused) return;
   const file = botFile(bot.id, "automations.json");
-  let busy = Boolean(runningRun(bot.id));
+  let busy = Boolean(runningRun(bot.id)) || drainInbox(bot);
   for (const a of readJSON(file, [])) {
     if (!a.enabled) continue;
     if (a.trigger.kind === "github") {
@@ -1004,8 +1023,9 @@ ${topics || "(none)"}`;
 function startTidy(bot) {
   changeBot(bot.id, (b) => { b.lastUpkeep = now(); });
   gitHome(botDir(bot.id), "Before memory upkeep");
-  return startRun(bot, { kind: "upkeep", name: "Memory upkeep", prompt: tidyPrompt(bot) });
+  return startRun(bot, { kind: "upkeep", name: "Memory upkeep", prompt: tidyPrompt(bot), snapshot: memoryHash(bot) });
 }
+const memoryHash = (bot) => crypto.createHash("sha256").update(readText(path.join(botDir(bot.id), "MEMORY.md")) ?? "").digest("hex");
 
 function applyTidy(bot, rec) {
   const home = botDir(bot.id);
@@ -1014,6 +1034,11 @@ function applyTidy(bot, rec) {
   let ops;
   try { ops = JSON.parse(String(rec.result).replace(/^[^[]*/, "").replace(/[^\]]*$/, "")); } catch { say("Its reply wasn't a list of changes; nothing changed.", "run-failed"); return; }
   if (!Array.isArray(ops) || !ops.length) { update(runFile(bot.id, rec.id), {}, (r) => { r.result = "Nothing to tidy."; r.quiet = true; }); return; }
+  // Its line numbers are MEMORY.md's when it started: if a chat changed it since, they'd point elsewhere.
+  if (rec.snapshot && rec.snapshot !== memoryHash(bot)) {
+    update(runFile(bot.id, rec.id), {}, (r) => { r.result = "MEMORY.md changed while it was tidying, so nothing changed. It tries again next time."; r.quiet = true; });
+    return;
+  }
   const file = path.join(home, "MEMORY.md");
   const lines = (readText(file) ?? "").split("\n");
   const isFact = (i) => i >= 0 && i < lines.length && /^\s*[-*]\s+\S/.test(lines[i]);
@@ -1054,24 +1079,30 @@ function applyTidy(bot, rec) {
   const at = kept.findIndex((l, i) => i > 0 && /^\s*[-*]\s/.test(l));
   if (pointers.length) kept.splice(at < 0 ? kept.length : at, 0, ...pointers.filter((p) => !kept.some((k) => k.includes(p.slice(14)))));
   writeAtomic(file, kept.join("\n"));
-  gitHome(home, "Memory upkeep");
+  const committed = summary.length && gitHome(home, "Memory upkeep");
+  const commit = committed ? run("git", ["rev-parse", "HEAD"], { cwd: home }).stdout.trim() || null : null;
   const text = summary.length ? `Tidied MEMORY.md: ${summary.join(", ")}.` : "Nothing to tidy.";
-  update(runFile(bot.id, rec.id), {}, (r) => { r.result = text; r.quiet = !summary.length; });
+  update(runFile(bot.id, rec.id), {}, (r) => { r.result = text; r.quiet = !summary.length; r.commit = commit; });
   if (summary.length) say(text);
 }
 
+const lastTidyRun = (botId) => runsOf(botId, 25).find((r) => r.kind === "upkeep" && r.status === "done" && r.commit && !r.undone) ?? null;
+
+// Reverts the last tidy's own commit: what the bot learned since stays. If it has since
+// changed the same lines, nothing is undone.
 function undoTidy(bot) {
   const home = botDir(bot.id);
-  const log = run("git", ["log", "--format=%H %s", "-n", "20"], { cwd: home }).stdout.trim().split("\n");
-  const idx = log.findIndex((l) => l.endsWith(" Memory upkeep"));
-  if (idx < 0) fail("there's no memory upkeep to undo");
-  const before = log[idx + 1]?.split(" ")[0] ?? fail("nothing before it");
-  // restore (not checkout) also deletes the topic files the upkeep made.
-  const r = run("git", ["restore", `--source=${before}`, "--staged", "--worktree", "--", "MEMORY.md", "memory"], { cwd: home });
-  if (r.code !== 0) fail(firstLine(r.stderr) || "couldn't restore");
-  gitHome(home, "Undo memory upkeep");
+  const rec = lastTidyRun(bot.id) ?? fail("there's no memory upkeep to undo");
+  gitHome(home, "Before undoing memory upkeep");
+  const git = (...args) => run("git", ["-c", "user.name=Herdr Bots", "-c", "user.email=bots@herdr.local", ...args], { cwd: home });
+  const r = git("revert", "--no-edit", rec.commit);
+  if (r.code !== 0) {
+    git("revert", "--abort");
+    fail("its memory changed in the same lines since that tidy, so nothing was undone");
+  }
+  update(runFile(bot.id, rec.id), {}, (x) => { x.undone = true; });
   bump();
-  return { restored: before };
+  return { reverted: rec.commit };
 }
 
 // ---- items -------------------------------------------------------------------------------
@@ -1161,6 +1192,18 @@ function itemCommand(a, bot) {
 
 // The owner's answer: kept on the item, then delivered to the bot: into its open chat when it's idle,
 // else to the run that asked (resumed), else a new background run.
+// What has to reach the bot while it's in a run waits here, and starts as a run of its own
+// when that run ends (finish) or at the daemon's next tick.
+const inboxFile = (botId) => botFile(botId, "inbox.json");
+function queueRun(bot, spec) { update(inboxFile(bot.id), [], (list) => { list.push(spec); }); }
+function drainInbox(bot) {
+  if (runningRun(bot.id) || !fs.existsSync(inboxFile(bot.id))) return false;
+  let next = null;
+  update(inboxFile(bot.id), [], (list) => { next = list.shift() ?? null; });
+  if (!next) return false;
+  try { startRun(bot, next); return true; } catch { queueRun(bot, next); return false; }
+}
+
 function answerItem(bot, n, text) {
   const it = withItem(bot, n, (it) => { it.comments.push({ by: "owner", text, at: now() }); it.ask = []; if (it.status === "needs-you") it.status = "in-progress"; });
   const message = `[Herdr Bots: your owner answered on item ${n} "${it.title}".]\n\n${text}`;
@@ -1169,9 +1212,10 @@ function answerItem(bot, n, text) {
     const r = run("hc", ["send", "--if", "idle", chat.address, message], { timeout: 15000 });
     if (r.code === 0) return { delivered: "chat", terminal: chat.address };
   }
-  if (runningRun(bot.id)) return { delivered: "later" };
   const asked = it.run ? readJSON(runFile(bot.id, it.run), null) : null;
-  startRun(bot, { kind: "answer", name: `Answer: ${it.title}`, item: n, prompt: `${headerFor({ kind: "answer" })} ${message}\n\nNobody is watching this run: your final message is your report in your Home.`, resume: asked?.session && asked.agent === bot.agent ? asked.session : null });
+  const spec = { kind: "answer", name: `Answer: ${it.title}`, item: n, prompt: `${headerFor({ kind: "answer" })} ${message}\n\nNobody is watching this run: your final message is your report in your Home.`, resume: asked?.session && asked.agent === bot.agent ? asked.session : null };
+  if (runningRun(bot.id)) { queueRun(bot, spec); return { delivered: "later" }; }
+  startRun(bot, spec);
   return { delivered: "run" };
 }
 
@@ -1212,9 +1256,9 @@ function startWorker(a, bot) {
   const wt = run("git", ["-C", repo, "worktree", "add", "-b", branch, folder, base], { timeout: 120000 });
   if (wt.code !== 0) fail(`git worktree add failed: ${firstLine(wt.stderr)}`);
   const spec = `${task}\n\n[Herdr Bots: you are a worker for the bot ${bot.name}. Work only in this checkout (${folder}, branch ${branch}). Commit your work. Open a pull request with gh when the task asks for one or when the work is ready, and own it until its checks pass. When you finish, or get stuck and need a decision, report with: herdr-bot worker report ${id} --bot ${bot.id} --status done|blocked --text '<what you did, the pull request link, what's left>'. For a long report write a file and pass --text-file.]`;
-  const argv = chatArgv({ ...bot, agent, projects: [] });
-  // A worker doesn't take the bot's rules: it's a plain agent in its worktree.
-  const plain = agent === "claude" ? argv.filter((x, i) => x !== "--append-system-prompt-file" && argv[i - 1] !== "--append-system-prompt-file") : argv;
+  // A worker doesn't take the bot's rules: it's a plain agent in its worktree. On another agent
+  // than the bot's, it starts on that agent's defaults: the bot's model belongs to the bot's agent.
+  const plain = chatArgv({ ...bot, agent, projects: [], ...(agent !== bot.agent ? { model: null, effort: null } : {}) }, { rules: false });
   const r = run("herdr-app", ["do", "space.new", JSON.stringify({ folder, argv: plain, task: spec, focus: false })], { timeout: 30000 });
   let made = {};
   try { made = JSON.parse(r.stdout); } catch { /* below */ }
@@ -1260,8 +1304,9 @@ function workerCommand(a, bot) {
     event({ kind: "worker", bot: bot.id, title: `${bot.emoji} ${bot.name} · worker ${status === "blocked" ? "is stuck" : "finished"}`, body: firstLine(text).slice(0, 200) });
     const chat = liveChats(bot, terms).find((c) => c.status === "idle" || c.status === "done");
     const msg = `[Herdr Bots: worker ${id} (${w.branch}${w.item ? `, item ${w.item}` : ""}) reports ${status}.]\n\n${text}`;
-    if (chat) run("hc", ["send", "--if", "idle", chat.address, msg], { timeout: 15000 });
-    else if (!runningRun(bot.id)) startRun(bot, { kind: "worker", name: `Worker report: ${w.task.slice(0, 60)}`, prompt: `${msg}\n\nNobody is watching this run: update the item, decide what's next, and make your final message your report for your owner.` });
+    const spec = { kind: "worker", name: `Worker report: ${w.task.slice(0, 60)}`, prompt: `${msg}\n\nNobody is watching this run: update the item, decide what's next, and make your final message your report for your owner.` };
+    const sent = chat && run("hc", ["send", "--if", "idle", chat.address, msg], { timeout: 15000 }).code === 0;
+    if (!sent) { if (runningRun(bot.id)) queueRun(bot, spec); else startRun(bot, spec); }
     return "Reported. Thanks.";
   }
   if (sub === "remove") {
@@ -1334,7 +1379,7 @@ function botState(bot, terms) {
   const soul = readText(path.join(home, "SOUL.md")) ?? "";
   const memory = readText(path.join(home, "MEMORY.md")) ?? "";
   const topics = fs.existsSync(path.join(home, "memory")) ? fs.readdirSync(path.join(home, "memory")).filter((f) => f.endsWith(".md")).sort() : [];
-  const lastUpkeep = runsOf(bot.id, 25).find((r) => r.kind === "upkeep" && r.status === "done");
+  const lastUpkeep = lastTidyRun(bot.id);
   return {
     ...bot, home, description: soulDescription(soul),
     memoryLines: memory.split("\n").filter((l) => /^\s*[-*]\s+\S/.test(l)).length,
@@ -1357,7 +1402,14 @@ function lsAll() {
 function setCommand(a, bot) {
   const key = a._[1] ?? fail("set what? name, emoji, color, agent, model, effort, permission, paused, upkeep");
   const value = a._[2] ?? opt(a, "value") ?? "";
+  // Asking an agent for its models takes seconds: never while holding bot.json's lock.
+  const cat = key === "model" || key === "effort" ? modelsFor(bot.agent) : null;
+  const effortsOf = (model) => {
+    const m = cat.models.find((x) => x.id === (model ?? cat.default.model));
+    return m?.efforts ?? (bot.agent === "claude" ? CLAUDE_EFFORTS : bot.agent === "antigravity" ? [] : ["low", "medium", "high", "xhigh"]);
+  };
   const out = changeBot(bot.id, (b) => {
+    if (cat && b.agent !== bot.agent) fail("its agent just changed: try again");
     if (key === "name") {
       const v = value.trim() || fail("a name");
       if (allBots().some((x) => x.id !== b.id && x.name.toLowerCase() === v.toLowerCase())) fail(`there's already a bot called ${v}`);
@@ -1371,10 +1423,10 @@ function setCommand(a, bot) {
       b.agent = value;
     } else if (key === "model") {
       b.model = value.trim() || null;
-      if (b.effort && !effortsFor(b.agent, b.model).includes(b.effort)) b.effort = null;
+      if (b.effort && !effortsOf(b.model).includes(b.effort)) b.effort = null;
     } else if (key === "effort") {
       const v = value.trim() || null;
-      if (v && !effortsFor(b.agent, b.model).includes(v)) fail(`${b.model ?? "the default model"} takes ${effortsFor(b.agent, b.model).join(", ")}`);
+      if (v && !effortsOf(b.model).includes(v)) fail(`${b.model ?? "the default model"} takes ${effortsOf(b.model).join(", ") || "no effort setting"}`);
       b.effort = v;
     }
     else if (key === "permission") { if (!PERMISSIONS.includes(value)) fail("ask, auto or full"); b.permission = value; }
