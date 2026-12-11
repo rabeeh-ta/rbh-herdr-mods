@@ -3,7 +3,7 @@ import { h_flex, v_flex, TextView, Editor, EditorState, InputState, Input } from
 import { theme, run, exec, openOverlay, shared, checking, watchFolder, readTextFile, writeTextFile, notify, pickFolder, window } from "herdr";
 import {
   ICONS, AGENT_NAME, icon, spinner, avatar, mark, pill, groupHead, row, panelFrame, panelHeader, countPill, solidButton, chip, iconButton,
-  heading, caption, card, group, settingRow, toggle, segmented, button, dropdown, ago, since, until, duration, firstLine,
+  heading, caption, card, group, settingRow, toggle, segmented, button, dropdown, ago, since, until, duration, firstLine, dateLabel,
 } from "./ui.js";
 import { cli, ROOT, NAV, REV, changed, openChat, chatsOf, STATUS_WORD, openDialog } from "./data.js";
 import { whenLabel, menuItems } from "./dialogs.js";
@@ -219,7 +219,7 @@ export class Panel {
       .when(Boolean(context) && context !== q?.q, (el) => el.child(div().max_h(52).overflow_hidden().text_size(12).line_height("17px").text_color(t.muted).child(context)))
       .child(h_flex().pt(2).gap(6).flex_wrap()
         .children((q?.options ?? []).map((o, i) => button(t, `opt-${b.id}-${item.n}-${i}`, o, (cx) => this.answer(cx, b, item, o),
-          { primary: q.recommended === i + 1, disabled: Boolean(this.busy) })))
+          { primary: q.recommended === i + 1, disabled: Boolean(this.busy), wrap: true })))
         .child(button(t, `reply-${b.id}-${item.n}`, sending ? "Sending…" : q?.options?.length ? "Something else…" : "Answer…", () => this.answerDialog(b, item), { disabled: Boolean(this.busy) })));
   }
 
@@ -294,7 +294,7 @@ export class Panel {
   }
 
   empty(t) {
-    const tpls = [["pr-review", "🔍", "#3b82f6", "Review pull requests I'm asked to review"], ["ci-failures", "🚦", "#ef4444", "Explain failing checks on my pull requests"], ["daily-standup", "☀️", "#f59e0b", "Write my standup every weekday morning"]];
+    const tpls = [["pr-review", "git-pull-request", "#3b82f6", "Review pull requests I'm asked to review"], ["ci-failures", "zap", "#ef4444", "Explain failing checks on my pull requests"], ["daily-standup", "calendar", "#f59e0b", "Write my standup every weekday morning"]];
     return v_flex().w_full()
       .child(v_flex().items_center().gap(8).px(16).pt(28).pb(18)
         .child(div().size(44).rounded(12).bg(t.surface).border_1().border_color(t.border).flex().items_center().justify_center().child(icon(ICONS.bot, 20, t.muted)))
@@ -303,8 +303,8 @@ export class Panel {
           .child("A bot does a job for you with Claude Code, Codex or Antigravity: when you ask, on a schedule, or when something happens on GitHub. It reports back here and remembers what it learns."))
         .child(div().pt(6).child(solidButton(t, "first-bot", "New bot", () => NEW_BOT()))))
       .child(groupHead(t, "Start from a template"))
-      .children(tpls.map(([id, emoji, color, text]) => row(t, `tpl-${id}`, () => NEW_BOT(id))
-        .child(avatar({ emoji, color }, 20)).child(div().flex_1().min_w(0).truncate().child(text))
+      .children(tpls.map(([id, icon, color, text]) => row(t, `tpl-${id}`, () => NEW_BOT(id))
+        .child(avatar({ icon, color }, 20)).child(div().flex_1().min_w(0).truncate().child(text))
         .child(svg(ICONS.right).size(12).flex_none().text_color(t.dim))));
   }
 
@@ -360,7 +360,7 @@ export class Panel {
         .children((i.comments ?? []).slice(-6).map((c) => v_flex().gap(1)
           .child(div().text_size(11).text_color(t.dim).child(`${c.by === "owner" ? "You" : b.name} · ${ago(c.at)}`))
           .child(div().text_size(12.5).line_height("18px").child(c.text))))
-        .when(i.links?.length > 0, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(i.links.join("  "))))
+        .when(i.links?.length > 0, (e) => e.child(v_flex().min_w(0).text_size(11.5).text_color(t.dim).children(i.links.map((l) => div().truncate().child(l)))))
         .child(h_flex().pt(2).gap(6)
           .child(button(t, `tell-${key}`, "Reply…", () => this.answerDialog(b, i)))
           .child(button(t, `done-${key}`, "Mark done", (cx) => this.act(cx, "done", () => cli(["item", "done", String(i.n), "--bot", b.id])), { disabled: Boolean(this.busy) })))));
@@ -472,8 +472,8 @@ export class Panel {
           .child(h_flex().id(`${key}-row`).min_h(44).px(16).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { open ? this.open.delete(key) : this.open.add(key); this.loadFiles(cx); cx.notify(); })
             .child(svg(open ? ICONS.down : ICONS.right).size(12).flex_none().text_color(t.dim))
-            .child(div().flex_1().text_size(13).child(`memory/${name}`))
-            .when(name === "archive.md", (el) => el.child(div().text_size(11.5).text_color(t.dim).child("retired lines"))))
+            .child(div().flex_1().min_w(0).truncate().text_size(13).child(`memory/${name}`))
+            .when(name === "archive.md", (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("retired lines"))))
           .when(open, (el) => el.child(div().px(16).pb(12).pl(36).text_size(12.5).child(TextView.markdown(`md-${key}`, f.topics[name] ?? "…").selectable(true))));
       }), "Longer notes it looks up when it needs them."));
     }
@@ -496,7 +496,7 @@ export class Panel {
       group(t, "Bot", [
         h_flex().min_h(52).px(16).py(12).gap(12).items_center().child(avatar(b, 32))
           .child(v_flex().flex_1().min_w(0).gap(2).child(div().text_size(13.5).child(b.name)).child(div().truncate().text_size(12).text_color(t.muted).child(b.description ?? "No description yet")))
-          .child(button(t, "edit-look", "Edit", () => openDialog({ role: "edit", bot: { id: b.id, name: b.name, emoji: b.emoji, color: b.color } }))),
+          .child(button(t, "edit-look", "Edit", () => openDialog({ role: "edit", bot: { id: b.id, name: b.name, icon: b.icon, emoji: b.emoji, color: b.color } }))),
         settingRow(t, "Paused", "No automations or memory upkeep while paused. Chats still work.", toggle(t, "paused", b.paused, set("paused", String(!b.paused)))),
       ]),
       group(t, "Runs on", [
@@ -537,7 +537,7 @@ export class Panel {
     const state = r.status === "running" ? ["Running", t.working] : r.status === "done" ? [r.quiet ? "Nothing to report" : "Done", r.quiet ? t.dim : t.done]
       : r.status === "cancelled" ? ["Stopped", t.dim] : ["Didn't finish", t.ansi1];
     const why = { schedule: auto?.when ?? "On a schedule", github: "A GitHub event", upkeep: "Memory upkeep", answer: "Your answer", worker: "A worker's report", manual: "You asked" }[r.kind] ?? "You asked";
-    const meta = [why, new Date(r.started).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
+    const meta = [why, dateLabel(r.started, true),
       r.ended ? duration(r.ended - r.started) : `${duration(Date.now() - r.started)} so far`, r.cost ? `$${r.cost.toFixed(2)}` : null].filter(Boolean).join(" · ");
     // Continue resumes the run's own session; it only exists once the run has ended.
     const canContinue = Boolean(r.session) && r.status !== "running" && r.agent === b.agent && r.kind !== "upkeep";
@@ -553,8 +553,8 @@ export class Panel {
           .when(canContinue, (e) => e.child(button(t, "continue", "Continue in chat", (cx) => this.chat(cx, b, { resume: r.session }), { primary: true })))
           .when(canAgain, (e) => e.child(button(t, "again", "Run again", (cx) => this.act(cx, "again", () => cli(["automation", "run", auto.id, "--bot", b.id, "--json"]), (res, cx) => { if (res?.id) this.go(cx, { page: "run", id: b.id, run: res.id }); }), { disabled: Boolean(this.busy) }))))),
     ];
-    if (r.status === "failed" && r.error) out.push(card(t, [div().px(16).py(12).text_size(12.5).text_color(t.ansi1).child(r.error)]));
-    if (r.result && !r.quiet) out.push(card(t, [div().px(16).py(12).text_size(13).child(TextView.markdown("run-result", r.result).selectable(true))]));
+    if (r.status === "failed" && r.error) out.push(card(t, [div().min_w(0).px(16).py(12).text_size(12.5).text_color(t.ansi1).child(r.error)]));
+    if (r.result && !r.quiet) out.push(card(t, [div().w_full().min_w(0).overflow_hidden().px(16).py(12).text_size(13).child(TextView.markdown("run-result", r.result).w_full().selectable(true))]));
     const fold = (key, title, count, body) => {
       const open = this.open.has(key);
       return v_flex()
@@ -567,10 +567,17 @@ export class Panel {
     if (r.steps?.length) {
       // While it runs, the steps are the thing to watch: open, newest last.
       if (r.status === "running") this.open.add(`steps:${r.id}`);
-      out.push(fold(`steps:${r.id}`, "What it did", `${r.steps.length} step${r.steps.length > 1 ? "s" : ""}`, () => v_flex().pl(28).pr(8).pb(4).gap(5)
-        .children(r.steps.slice(-40).map((s) => h_flex().gap(8).items_start()
-          .child(div().w(56).flex_none().truncate().text_size(11).text_color(t.dim).child(s.kind))
-          .child(div().flex_1().min_w(0).max_h(50).overflow_hidden().text_size(12).text_color(s.kind === "says" ? t.foreground : t.muted).child(s.text))))));
+      // What it said wraps, cut short; a tool call is one line: its short name, then its arguments ending in "…".
+      // The whole step is in the tooltip.
+      out.push(fold(`steps:${r.id}`, "What it did", `${r.steps.length} step${r.steps.length > 1 ? "s" : ""}`, () => v_flex().pl(28).pr(8).pb(4).gap(6).min_w(0)
+        .children(r.steps.slice(-40).map((s, i) => {
+          const text = oneLine(s.text);
+          if (s.kind === "says") return div().min_w(0).text_size(12).line_height("17px").text_color(t.foreground).child(clip(text, 220));
+          const [name, server] = toolName(s.kind);
+          return h_flex().id(`step-${i}`).gap(8).items_center().min_w(0).tooltip(clip(`${server ? `${server}: ` : ""}${name}  ${text}`, 600))
+            .child(div().flex_none().max_w(110).truncate().text_size(11.5).font_medium().text_color(t.muted).child(name))
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(clip(text, 200)));
+        }))));
     }
     out.push(fold(`prompt:${r.id}`, "What it was asked", null, () => div().pl(28).pr(8).pb(4).text_size(12).line_height("17px").text_color(t.muted).child(r.prompt ?? "")));
     return out;
@@ -609,6 +616,14 @@ export class Panel {
   }
 }
 
+// A step's text on one line, and cut to n characters.
+const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+// "mcp__mixpanel__Run-Query" → ["Run-Query", "mixpanel"]; a built-in tool keeps its name.
+const toolName = (kind) => { const m = /^mcp__(.+?)__(.+)$/.exec(kind ?? ""); return m ? [m[2], m[1]] : [kind ?? "Tool", null]; };
+// A tool's arguments as "key: value, …", which wraps and reads better than packed JSON.
+const argsText = (i) => Object.entries(i).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join(", ").slice(0, 300);
+
 // What a run did, step by step, from its log: what it said and the tools it used.
 function steps(log, agent) {
   const out = [], said = new Map();
@@ -620,7 +635,7 @@ function steps(log, agent) {
         if (c.type === "text" && c.text?.trim()) out.push({ kind: "says", text: c.text.trim() });
         if (c.type === "tool_use") {
           const i = c.input ?? {};
-          out.push({ kind: c.name, text: i.description ?? i.command ?? i.file_path ?? i.pattern ?? i.url ?? i.query ?? JSON.stringify(i).slice(0, 160) });
+          out.push({ kind: c.name, text: i.description ?? i.command ?? i.file_path ?? i.pattern ?? i.url ?? i.query ?? argsText(i) });
         }
       }
     }

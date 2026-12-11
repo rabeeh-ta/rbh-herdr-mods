@@ -2,7 +2,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, Popup } from "gpui-base";
 import { theme, props, closeOverlay, readTextFile, appHome, knownAgents, pickFolder, openOverlay, checking, exec, panes } from "herdr";
 import {
-  ICONS, avatar, segmented, stepper, dialog, fieldLabel, hint, inputBox, areaBox, dialogButton, dialogButtons, row, groupHead,
+  ICONS, BOT_ICONS, avatar, segmented, stepper, dialog, fieldLabel, hint, inputBox, areaBox, dialogButton, dialogButtons, row, groupHead,
   menuItem, iconButton,
 } from "./ui.js";
 import { cli, changed, go, openChat, showPanel, chatsOf, openDialog } from "./data.js";
@@ -13,7 +13,6 @@ import { cli, changed, go, openChat, showPanel, chatsOf, openDialog } from "./da
 // only for daily, weekday and weekly schedules, the days only for weekly, the repository only
 // for GitHub events.
 
-const EMOJI = ["🤖", "🦉", "🦊", "🐙", "🐝", "🦀", "🐢", "🦄", "🐳", "🦕", "🧠", "🔍", "🛡️", "🚀", "📬", "☀️", "🐞", "📦", "📝", "🚦", "🧾", "🗂️", "📚", "⚡"];
 const COLORS = ["#3b82f6", "#a855f7", "#ec4899", "#ef4444", "#f97316", "#f59e0b", "#22c55e", "#14b8a6", "#0ea5e9", "#64748b"];
 const EVENTS = [
   ["review-requested", "Your review is requested", false],
@@ -54,23 +53,24 @@ function watchFocus(state, self, key) {
 
 const errorLine = (t, e) => div().pt(10).text_size(12).text_color(t.ansi1).child(e);
 
-// The emoji and colour pickers, shared by New bot and Name and picture.
+// The icon and colour pickers, shared by New bot and Name and picture. The icons show in the chosen colour.
 function looks(t, self) {
   return v_flex().gap(8)
-    .child(h_flex().gap(2).flex_wrap().children(EMOJI.map((e) => div().id(`emoji-${e}`).size(28).rounded(7).flex().items_center().justify_center().text_size(15)
-      .cursor_pointer().when(e === self.emoji, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
-      .on_click((_ev, cx) => { self.emoji = e; cx.notify(); }).child(e))))
+    .child(h_flex().gap(2).flex_wrap().children(BOT_ICONS.map((n) => div().id(`icon-${n}`).size(28).rounded(7).flex().items_center().justify_center()
+      .cursor_pointer().when(n === self.icon, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).tooltip(n)
+      .on_click((_ev, cx) => { self.icon = n; cx.notify(); })
+      .child(svg(`mods/bots/icons/${n}.svg`).size(16).text_color(n === self.icon ? self.color : t.muted)))))
     .child(h_flex().gap(6).px(4).children(COLORS.map((c) => div().id(`color-${c}`).size(18).rounded(9).bg(c).cursor_pointer()
       .border_2().border_color(c === self.color ? t.foreground : t.popover)
       .on_click((_ev, cx) => { self.color = c; cx.notify(); }))));
 }
 
-// The picture as a button: a click opens the emoji and colour choices under it.
+// The picture as a button: a click opens the icon and colour choices under it.
 function picture(t, self, size = 36) {
   const trigger = div().id("picture").rounded(Math.max(5, Math.round(size * 0.26))).border_1().border_color(self.picking ? t.accent : t.input)
     .cursor_pointer().hover((s) => s.border_color(t.accent)).tooltip("Change the picture")
     .on_click((_e, cx) => { self.picking = !self.picking; cx.notify(); })
-    .child(avatar({ emoji: self.emoji, color: self.color }, size - 2));
+    .child(avatar({ icon: self.icon, emoji: self.emoji, color: self.color }, size - 2));
   return Popup.new("picture-popover", trigger).when(Boolean(self.picking), (el) => el.content(
     v_flex().w(300).mt(4).p(10).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
       .on_mouse_down_out((_e, cx) => { self.picking = false; cx.notify(); })
@@ -84,7 +84,7 @@ export class NewBot {
     this.handle = cx.focus_handle();
     this.templates = [];
     this.page = "pick"; this.at = 0; this.filter = "";
-    this.emoji = "🤖"; this.color = COLORS[0]; this.agent = "claude"; this.permission = "auto"; this.projects = [];
+    this.icon = "bot"; this.color = COLORS[0]; this.agent = "claude"; this.permission = "auto"; this.projects = [];
     this.installed = null; this.busy = false; this.error = null; this.focused = "search";
     this.search = InputState.new({ placeholder: "Search templates…" });
     this.search.on("change", (_e, cx) => { this.filter = this.search.value(); this.at = 0; cx.notify(); });
@@ -134,7 +134,7 @@ export class NewBot {
     this.tpl = tpl; this.page = "form"; this.error = null;
     this.name.set_value(tpl?.name ?? "");
     this.purpose.set_value("");
-    this.emoji = tpl?.emoji ?? "🤖";
+    this.icon = tpl?.icon ?? "bot";
     this.color = tpl?.color ?? COLORS[Math.floor(Math.random() * COLORS.length)];
     this.name.focus();
     cx.timer.after(150, () => this.name.focus());
@@ -149,7 +149,7 @@ export class NewBot {
     cx.spawn(async (cx) => {
       try {
         const purpose = this.purpose.value().trim();
-        const bot = await cli(["create", "--json", "--name", name, "--agent", this.agent, "--permission", this.permission, "--emoji", this.emoji, "--color", this.color,
+        const bot = await cli(["create", "--json", "--name", name, "--agent", this.agent, "--permission", this.permission, "--icon", this.icon, "--color", this.color,
           ...(this.tpl ? ["--template", this.tpl.id] : []), ...(purpose ? ["--purpose", purpose] : []), ...this.projects.flatMap((p) => ["--project", p])]);
         changed();
         showPanel();
@@ -178,7 +178,7 @@ export class NewBot {
     const list = this.choices();
     const item = (tpl, i) => row(t, tpl ? `tpl-${tpl.id}` : "scratch", (cx) => this.choose(cx, tpl), { selected: i === this.at, tall: true })
       .gap(10)
-      .child(avatar(tpl ?? { emoji: "✏️", color: "#64748b" }, 30))
+      .child(avatar(tpl ?? { icon: "bot", color: "#64748b" }, 30))
       .child(v_flex().flex_1().min_w(0).gap(1)
         .child(div().truncate().text_color(t.foreground).child(tpl ? tpl.name : "Start from scratch"))
         .child(div().truncate().text_size(11.5).text_color(t.dim).child(tpl ? tpl.line : "Name it and give it a job.")))
@@ -417,7 +417,7 @@ export class EditDialog {
   init(cx) {
     const { bot } = props();
     this.handle = cx.focus_handle();
-    this.emoji = bot.emoji; this.color = bot.color; this.busy = false; this.error = null; this.focused = "name";
+    this.icon = bot.icon ?? null; this.emoji = bot.emoji; this.color = bot.color; this.busy = false; this.error = null; this.focused = "name";
     this.name = InputState.new({ value: bot.name });
     this.name.set_selected_range({ start: 0, end: bot.name.length });
     this.name.on("submit", (_e, cx) => this.save(cx));
@@ -433,7 +433,7 @@ export class EditDialog {
       try {
         const name = this.name.value().trim();
         if (name && name !== bot.name) await cli(["set", "name", name, "--bot", bot.id]);
-        if (this.emoji !== bot.emoji) await cli(["set", "emoji", this.emoji, "--bot", bot.id]);
+        if (this.icon && this.icon !== bot.icon) await cli(["set", "icon", this.icon, "--bot", bot.id]);
         if (this.color !== bot.color) await cli(["set", "color", this.color, "--bot", bot.id]);
         changed(); close();
       } catch (e) { this.error = String(e.message ?? e); this.busy = false; cx.notify(); }
@@ -443,7 +443,7 @@ export class EditDialog {
     const t = theme();
     return dialog(t, "bots-edit", this.handle, "Name and picture", null, close)
       .child(fieldLabel(t, "Name"))
-      .child(h_flex().gap(10).items_center().child(avatar({ emoji: this.emoji, color: this.color }, 36)).child(inputBox(t, Input.new(this.name), this.focused === "name").flex_1()))
+      .child(h_flex().gap(10).items_center().child(avatar({ icon: this.icon, emoji: this.emoji, color: this.color }, 36)).child(inputBox(t, Input.new(this.name), this.focused === "name").flex_1()))
       .child(fieldLabel(t, "Picture"))
       .child(looks(t, this))
       .when(Boolean(this.error), (el) => el.child(errorLine(t, this.error)))

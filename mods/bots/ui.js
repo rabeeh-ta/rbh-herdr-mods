@@ -26,10 +26,19 @@ export const icon = (path, size, color) =>
 
 export const spinner = (t, size = 12, color) => svg(ICONS.spinner).size(size).flex_none().text_color(color ?? t.working).spin(900);
 
-// A bot's picture: its emoji on its colour, tinted as the Agents list tints "Needs you".
-export const avatar = (bot, size = 30) =>
-  div().size(size).flex_none().rounded(Math.max(5, Math.round(size * 0.26))).bg(`${bot.color ?? "#64748b"}26`)
-    .flex().items_center().justify_center().text_size(Math.round(size * 0.58)).child(bot.emoji ?? "🤖");
+// The icons a bot's picture can be: Lucide, in mods/bots/icons.
+export const BOT_ICONS = ["bot", "trending-up", "chart-line", "message-circle", "shopping-bag", "newspaper", "mail", "globe", "code",
+  "git-pull-request", "bug", "rocket", "calendar", "bell", "users", "database", "shield", "search", "file-text", "zap", "briefcase",
+  "megaphone", "book-open", "wrench"];
+
+// A bot's picture: its icon in its colour, on that colour's tint as the Agents list tints "Needs you".
+// A bot from before icons has only an emoji, shown instead.
+export const avatar = (bot, size = 30) => {
+  const color = bot.color ?? "#64748b";
+  const tile = div().size(size).flex_none().rounded(Math.max(5, Math.round(size * 0.26))).bg(`${color}26`).flex().items_center().justify_center();
+  return /^[a-z0-9-]+$/.test(bot.icon ?? "") ? tile.child(svg(OURS(bot.icon)).size(Math.round(size * 0.58)).flex_none().text_color(color))
+    : tile.text_size(Math.round(size * 0.58)).child(bot.emoji ?? "🤖");
+};
 
 // ---- the Agents list --------------------------------------------------------------------------
 
@@ -128,10 +137,10 @@ export const toggle = (t, id, on, onClick) =>
     .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
     .child(div().w(16).h(16).rounded(8).bg(on ? t.accent_foreground : t.muted));
 
-// options: [value, label, disabled?]
+// options: [value, label, disabled?]. In a narrow panel the options shrink and end in "…".
 export const segmented = (t, id, options, current, select) =>
-  h_flex().p(2).gap(2).rounded(8).border_1().border_color(t.border).bg(t.background).flex_none().children(options.map(([value, label, disabled]) =>
-    div().id(`${id}-${value}`).px(12).py(4).rounded(6).text_size(13)
+  h_flex().p(2).gap(2).rounded(8).border_1().border_color(t.border).bg(t.background).flex_none().max_w_full().min_w(0).children(options.map(([value, label, disabled]) =>
+    div().id(`${id}-${value}`).px(12).py(4).min_w(0).truncate().rounded(6).text_size(13)
       .when(current === value, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
       .when(current !== value && !disabled, (el) => el.cursor_pointer().text_color(t.muted).hover((s) => s.text_color(t.foreground)))
       .when(current !== value && Boolean(disabled), (el) => el.text_color(t.dim))
@@ -171,8 +180,9 @@ export function stepper(t, id, value, onMinus, onPlus) {
 }
 
 // primary: the solid colour the dialogs use for their main button (a suggested reply).
-export const button = (t, id, label, onClick, { disabled = false, primary = false } = {}) =>
-  div().id(id).px(12).py(5).flex_none().rounded(7).border_1().border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.raised).text_size(13)
+// wrap: a label that can be a sentence wraps inside the width it's given instead of running off it.
+export const button = (t, id, label, onClick, { disabled = false, primary = false, wrap = false } = {}) =>
+  div().id(id).px(12).py(5).flex_none().when(wrap, (el) => el.max_w_full().min_w(0).line_height("17px")).rounded(7).border_1().border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.raised).text_size(13)
     .text_color(disabled ? t.dim : primary ? t.solid_foreground : t.foreground)
     .when(disabled, (el) => el.opacity(0.6))
     .when(!disabled, (el) => el.cursor_pointer().hover((s) => (primary ? s.opacity(0.88) : s.bg(t.hover))))
@@ -223,6 +233,13 @@ export const menuHead = (t, text) => div().px(9).pt(8).pb(4).text_size(11).text_
 
 // ---- time ---------------------------------------------------------------------------------------
 
+// Herdr's JavaScript ignores toLocaleString's options ("12/11/2026, 03:11:44 PM"), so dates are spelled out here.
+const MONTH = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const clock = (d) => `${d.getHours() % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? "AM" : "PM"}`;
+// "Dec 11", or with the time "Dec 11, 3:11 PM".
+export const dateLabel = (t, withTime = false) => { const d = new Date(t); return `${MONTH[d.getMonth()]} ${d.getDate()}${withTime ? `, ${clock(d)}` : ""}`; };
+
 // "just now" / "5m ago", for sentences; ago() is the bare form for right-hand columns.
 export function since(t) {
   if (!t) return "";
@@ -236,7 +253,7 @@ export function ago(t) {
   if (s < 3600) return `${Math.floor(s / 60)}m`;
   if (s < 86400) return `${Math.floor(s / 3600)}h`;
   if (s < 7 * 86400) return `${Math.floor(s / 86400)}d`;
-  return new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  return dateLabel(t);
 }
 export function until(t) {
   if (!t) return "";
@@ -244,7 +261,8 @@ export function until(t) {
   if (s < 60) return "now";
   if (s < 3600) return `in ${Math.round(s / 60)}m`;
   if (s < 86400) { const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return m && h < 6 ? `in ${h}h ${m}m` : `in ${h}h`; }
-  return new Date(t).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" });
+  const d = new Date(t);
+  return `${WEEKDAY[d.getDay()]} ${clock(d)}`;
 }
 export function duration(ms) {
   const s = Math.round(ms / 1000);

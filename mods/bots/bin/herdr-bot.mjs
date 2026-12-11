@@ -27,6 +27,12 @@ const MEMORY_CAP = 200;
 const QUIET = "[quiet]";
 const RUN_LIMIT = 90 * 60e3; // a run's longest: then it's stopped and marked failed
 const AGENT_NAME = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
+// A bot's picture is a Lucide icon from the mod's icons/ folder, in its colour. Bots made before
+// icons have only an emoji, which still shows. In plain text (notifications, tab names) a bot with
+// an icon is just its name: an icon can't go there.
+const iconExists = (name) => typeof name === "string" && /^[a-z0-9-]+$/.test(name) && fs.existsSync(path.join(MOD, "icons", `${name}.svg`));
+const checkIcon = (name) => iconExists(name) ? name : fail(`no icon called ${name}: one of ${fs.readdirSync(path.join(MOD, "icons")).filter((f) => f.endsWith(".svg")).map((f) => f.slice(0, -4)).join(", ")}`);
+const label = (bot) => (iconExists(bot.icon) ? bot.name : `${bot.emoji} ${bot.name}`);
 const PERMISSIONS = ["ask", "auto", "full"];
 const COLORS = ["#3b82f6", "#a855f7", "#ec4899", "#ef4444", "#f97316", "#f59e0b", "#22c55e", "#14b8a6", "#0ea5e9", "#64748b"];
 const GITHUB_EVENTS = {
@@ -217,6 +223,7 @@ function createBot(a) {
   const permission = opt(a, "permission") ?? "auto";
   if (!PERMISSIONS.includes(permission)) fail("--permission is ask, auto or full");
   const projects = opts(a, "project").map(checkProject);
+  const icon = checkIcon(opt(a, "icon") ?? tpl?.icon ?? "bot");
   let id = slug(name);
   for (let n = 2; fs.existsSync(botDir(id)); n++) id = `${slug(name)}-${n}`;
   const home = botDir(id);
@@ -225,6 +232,7 @@ function createBot(a) {
   const bot = {
     id, name, agent, permission, projects,
     emoji: opt(a, "emoji") ?? tpl?.emoji ?? "🤖",
+    icon,
     color: opt(a, "color") ?? tpl?.color ?? COLORS[[...name].reduce((h, c) => (h * 31 + c.codePointAt(0)) >>> 0, 7) % COLORS.length],
     model: opt(a, "model") ?? null,
     template: tpl?.id ?? null,
@@ -422,7 +430,10 @@ function modelFlags(bot) {
 
 // ---- launching the agent -----------------------------------------------------------------
 
-function addDirs(bot, flag) { return bot.projects.filter((p) => fs.existsSync(p)).flatMap((p) => [flag, p]); }
+// `--add-dir=<dir>`, one per folder: Claude's --add-dir takes any number of values, so with
+// `--add-dir <dir>` last, the first message Herdr appends to a chat's argv became one more folder.
+// The `=` form ends the value there (Claude, Codex and agy all take it).
+function addDirs(bot, flag) { return bot.projects.filter((p) => fs.existsSync(p)).map((p) => `${flag}=${p}`); }
 
 // Antigravity's permissions for a run nobody watches. "ask" can't ask: files can be read and
 // written, shell commands are refused. A tidy only reads. (agy 1.5 --settings, session-only.)
@@ -641,7 +652,7 @@ function finishRecord(bot, runId, fields) {
   if (rec.status !== "cancelled") {
     event({
       kind: rec.quiet ? "run-quiet" : rec.status === "done" ? "run-done" : "run-failed", bot: bot.id, run: rec.id,
-      title: `${bot.emoji} ${bot.name} · ${rec.name}`,
+      title: `${label(bot)} · ${rec.name}`,
       body: rec.status === "done" ? firstLine(rec.result).slice(0, 200) : `Didn't finish: ${firstLine(rec.error).slice(0, 180)}`,
     });
   }
@@ -1029,7 +1040,7 @@ const memoryHash = (bot) => crypto.createHash("sha256").update(readText(path.joi
 
 function applyTidy(bot, rec) {
   const home = botDir(bot.id);
-  const say = (body, kind = "upkeep") => event({ kind, bot: bot.id, run: rec.id, title: `${bot.emoji} ${bot.name} · Memory upkeep`, body });
+  const say = (body, kind = "upkeep") => event({ kind, bot: bot.id, run: rec.id, title: `${label(bot)} · Memory upkeep`, body });
   if (rec.status !== "done") { say(`Didn't finish: ${firstLine(rec.error)}`, "run-failed"); return; }
   let ops;
   try { ops = JSON.parse(String(rec.result).replace(/^[^[]*/, "").replace(/[^\]]*$/, "")); } catch { say("Its reply wasn't a list of changes; nothing changed.", "run-failed"); return; }
@@ -1175,7 +1186,7 @@ function itemCommand(a, bot) {
       } else if (status && status !== "needs-you") it.ask = [];
       it.run = process.env.HERDR_BOT_RUN ?? it.run ?? null;
     });
-    if (status === "needs-you") event({ kind: "needs-you", bot: bot.id, item: n, title: `${bot.emoji} ${bot.name} needs you`, body: it.ask[0]?.q ?? it.title });
+    if (status === "needs-you") event({ kind: "needs-you", bot: bot.id, item: n, title: `${label(bot)} needs you`, body: it.ask[0]?.q ?? it.title });
     return `Item ${n} is ${it.status}.`;
   }
   if (sub === "done" || sub === "cancel") {
@@ -1301,7 +1312,7 @@ function workerCommand(a, bot) {
     const status = opt(a, "status") ?? "done";
     update(workersFile(bot), [], (l) => { const x = l.find((y) => y.id === id); if (x) { x.report = text; x.status = status; x.reported = now(); } });
     if (w.item) { try { withItem(bot, w.item, (it) => { it.comments.push({ by: "bot", text: `Worker ${id} (${w.branch}): ${text}`, at: now() }); }); } catch { /* item gone */ } }
-    event({ kind: "worker", bot: bot.id, title: `${bot.emoji} ${bot.name} · worker ${status === "blocked" ? "is stuck" : "finished"}`, body: firstLine(text).slice(0, 200) });
+    event({ kind: "worker", bot: bot.id, title: `${label(bot)} · worker ${status === "blocked" ? "is stuck" : "finished"}`, body: firstLine(text).slice(0, 200) });
     const chat = liveChats(bot, terms).find((c) => c.status === "idle" || c.status === "done");
     const msg = `[Herdr Bots: worker ${id} (${w.branch}${w.item ? `, item ${w.item}` : ""}) reports ${status}.]\n\n${text}`;
     const spec = { kind: "worker", name: `Worker report: ${w.task.slice(0, 60)}`, prompt: `${msg}\n\nNobody is watching this run: update the item, decide what's next, and make your final message your report for your owner.` };
@@ -1381,7 +1392,7 @@ function botState(bot, terms) {
   const topics = fs.existsSync(path.join(home, "memory")) ? fs.readdirSync(path.join(home, "memory")).filter((f) => f.endsWith(".md")).sort() : [];
   const lastUpkeep = lastTidyRun(bot.id);
   return {
-    ...bot, home, description: soulDescription(soul),
+    ...bot, icon: iconExists(bot.icon) ? bot.icon : null, home, description: soulDescription(soul),
     memoryLines: memory.split("\n").filter((l) => /^\s*[-*]\s+\S/.test(l)).length,
     topics, items: items.filter(openItem).concat(items.filter((i) => !openItem(i)).slice(-8)),
     automations: autos, runs, workers, chats: liveChats(bot, terms),
@@ -1400,7 +1411,7 @@ function lsAll() {
 }
 
 function setCommand(a, bot) {
-  const key = a._[1] ?? fail("set what? name, emoji, color, agent, model, effort, permission, paused, upkeep");
+  const key = a._[1] ?? fail("set what? name, icon, emoji, color, agent, model, effort, permission, paused, upkeep");
   const value = a._[2] ?? opt(a, "value") ?? "";
   // Asking an agent for its models takes seconds: never while holding bot.json's lock.
   const cat = key === "model" || key === "effort" ? modelsFor(bot.agent) : null;
@@ -1415,6 +1426,7 @@ function setCommand(a, bot) {
       if (allBots().some((x) => x.id !== b.id && x.name.toLowerCase() === v.toLowerCase())) fail(`there's already a bot called ${v}`);
       b.name = v;
     } else if (key === "emoji") b.emoji = value || "🤖";
+    else if (key === "icon") b.icon = checkIcon(value.trim() || "bot");
     else if (key === "color") { if (!/^#[0-9a-f]{6}$/i.test(value)) fail("a color like #3b82f6"); b.color = value; }
     else if (key === "agent") {
       if (!AGENT_NAME[value]) fail("claude, codex or antigravity");
@@ -1470,8 +1482,8 @@ const HELP = `herdr-bot: Herdr's bots.
 
 Bots
   herdr-bot ls [--json]                         every bot (the panel's view with --json)
-  herdr-bot create --name N [--agent claude|codex|antigravity] [--purpose '...'] [--template id] [--project path]... [--emoji 🤖] [--color #hex] [--permission ask|auto|full]
-  herdr-bot set <key> <value> [--bot B]         name, emoji, color, agent, model, effort, permission, paused, upkeep (nightly|weekly|off)
+  herdr-bot create --name N [--agent claude|codex|antigravity] [--purpose '...'] [--template id] [--project path]... [--icon bot] [--emoji 🤖] [--color #hex] [--permission ask|auto|full]
+  herdr-bot set <key> <value> [--bot B]         name, icon (a file in icons/), emoji, color, agent, model, effort, permission, paused, upkeep (nightly|weekly|off)
   herdr-bot models --agent claude|codex|antigravity [--json]  the models and effort levels the agent takes
   herdr-bot delete --bot B                      moves it to ~/.herdr/bots/.trash
   herdr-bot templates [--json]
@@ -1520,7 +1532,7 @@ async function main() {
   if (cmd === "ls") {
     const all = lsAll();
     if (has(a, "json")) return all;
-    return all.bots.length ? all.bots.map((b) => `${b.emoji} ${b.name} (${b.id}) — ${AGENT_NAME[b.agent]}${b.paused ? ", paused" : ""}${b.description ? `: ${b.description}` : ""}`).join("\n") : "No bots yet.";
+    return all.bots.length ? all.bots.map((b) => `${label(b)} (${b.id}) — ${AGENT_NAME[b.agent]}${b.paused ? ", paused" : ""}${b.description ? `: ${b.description}` : ""}`).join("\n") : "No bots yet.";
   }
   if (cmd === "models") { const m = modelsFor(opt(a, "agent") ?? "claude"); return has(a, "json") ? m : m.models.map((x) => `${x.id}: ${x.name} — ${x.about}`).join("\n"); }
   if (cmd === "templates") return has(a, "json") ? templates() : templates().map((t) => `${t.id}: ${t.name} — ${t.line}`).join("\n");
@@ -1548,7 +1560,7 @@ async function main() {
       const argv = chatArgv(bot, { resume: opt(a, "resume"), last: has(a, "continue") });
       const first = has(a, "first") || bot.firstRun;
       if (bot.firstRun) changeBot(bot.id, (b) => { b.firstRun = false; });
-      return { argv, folder: botDir(bot.id), name: `${bot.emoji} ${bot.name}`, task: first && !opt(a, "resume") && !has(a, "continue") ? firstChatMessage(bot) : null };
+      return { argv, folder: botDir(bot.id), name: label(bot), task: first && !opt(a, "resume") && !has(a, "continue") ? firstChatMessage(bot) : null };
     }
     case "rules": return rulesText(bot);
     case "run": {
