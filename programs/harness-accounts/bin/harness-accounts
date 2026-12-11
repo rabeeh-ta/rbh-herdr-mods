@@ -1,0 +1,1303 @@
+#!/usr/bin/python3 -I
+"""harness-accounts: several Claude Code and Codex logins, one picked at a time.
+
+Each added account is a folder: Claude's CLAUDE_CONFIG_DIR or Codex's CODEX_HOME.
+`ha-wrap` (as `claude` / `codex` on PATH) reads `<tool>.selected` and points the
+real program at that folder. "default" is the normal login in ~/.claude or ~/.codex,
+which this tool never changes.
+
+Accounts
+  harness-accounts list                        JSON: settings, accounts, cached usage
+  harness-accounts new claude|codex            make an empty account folder, JSON {id, path}
+  harness-accounts login claude|codex ID|default  sign that folder in (runs in a terminal)
+  harness-accounts use claude|codex ID|default pick it for new runs
+  harness-accounts remove claude|codex ID      sign out and delete the folder
+  harness-accounts name claude|codex ID TEXT   rename ("" goes back to the email)
+  harness-accounts pause claude|codex ID on|off   keep it out of automatic switching
+  harness-accounts order claude|codex ID up|down  automatic switching tries accounts in order
+  harness-accounts usage claude|codex ID|default  JSON: 5-hour and weekly use (cached)
+  harness-accounts refresh                     fetch usage for every signed-in account
+
+Running agents (this computer's Herdr terminals)
+  harness-accounts panes                       JSON: each Claude/Codex pane, its account, limited?
+  harness-accounts move ADDRESS ID|default     restart that pane's conversation on an account
+  harness-accounts handoff ADDRESS             continue that pane's work in the other agent
+  harness-accounts tick                        automatic switching: one pass, JSON events
+
+Settings
+  harness-accounts set KEY JSON                autoSwitch, threshold, retryLimited, handoff,
+                                               onSwitch ("ask"|"restart"|"keep"), showLeft
+  harness-accounts doctor                      is the wrapper first on PATH in zsh?
+"""
+import base64
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+HOME = os.path.expanduser("~")
+ROOT = os.environ.get("HARNESS_ACCOUNTS_HOME") or os.path.join(HOME, ".config", "harness-accounts")
+BIN = os.path.join(ROOT, "bin")
+TOOLS = ("claude", "codex")
+NAME = {"claude": "Claude", "codex": "Codex"}
+DEFAULT_DIR = {"claude": os.path.join(HOME, ".claude"), "codex": os.path.join(HOME, ".codex")}
+ENV_VAR = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
+ID_RE = re.compile(r"^[0-9a-f]{8}$")
+SETTINGS = os.path.join(ROOT, "settings.json")
+STATE = os.path.join(ROOT, "state.json")      # cooldowns, handled limit events
+USAGE = os.path.join(ROOT, "usage.json")      # last usage report per account
+
+DEFAULTS = {
+    "autoSwitch": False,    # the master switch for everything automatic
+    "threshold": 80,        # switch new runs once the account in use reaches this % of a window
+    "retryLimited": True,   # a pane that hit its limit resumes on the next account
+    "handoff": False,       # every account of an agent out: continue in the other agent
+    "onSwitch": "ask",      # sessions still running on the previous account after a switch
+    "showLeft": False,      # show % left instead of % used
+    "order": {"claude": [], "codex": []},
+    "paused": {"claude": [], "codex": []},
+    "names": {},
+}
+COOLDOWN_DEFAULT = 5 * 3600
+USAGE_FRESH = 10 * 60          # older readings are fetched again before a decision
+CONTINUE_PROMPT = "Continue where you left off. Retry with the same models you were using, including for subagents."
+
+# Claude: what stays private to each account. Everything else in ~/.claude is linked,
+# so settings, CLAUDE.md, skills, plugins, commands, agents and history are shared.
+CLAUDE_PRIVATE = {".credentials.json", ".claude.json", "sessions", "backups", "telemetry",
+                  "stats-cache.json", "mcp-needs-auth-cache.json", ".DS_Store"}
+CLAUDE_PRIVATE_PREFIX = ("daemon", "policy-limits", "remote-settings", ".last-")
+CLAUDE_SHARED_DIRS = ("projects", "todos", "file-history", "plans", "tasks", "shell-snapshots",
+                      "session-env", "paste-cache", "commands", "agents", "skills")
+CLAUDE_AUTH_KEYS = {"oauthAccount", "primaryApiKey", "customApiKeyResponses", "knownAccounts"}
+# Codex: only these are linked (as Orca does). Its databases, sockets and daemon state stay
+# per account: a linked SQLite file would get its -wal and -shm beside the link, not the file.
+CODEX_SHARED = ("config.toml", "AGENTS.md", "skills", "hooks", "hooks.json", "plugins", "prompts",
+                "rules", "themes", "sessions", "history.jsonl")
+
+# Flags kept when a session restarts (with their value when they take one).
+KEEP_FLAGS = {
+    "claude": {"--dangerously-skip-permissions": 0, "--allow-dangerously-skip-permissions": 0,
+               "--model": 1, "--permission-mode": 1, "--effort": 1, "--add-dir": 1, "--settings": 1,
+               "--mcp-config": 1, "--verbose": 0, "--chrome": 0, "--agent": 1, "--fallback-model": 1},
+    "codex": {"--no-daemon": 0, "-m": 1, "--model": 1, "-s": 1, "--sandbox": 1, "-a": 1,
+              "--ask-for-approval": 1, "--full-auto": 0, "--dangerously-bypass-approvals-and-sandbox": 0,
+              "-c": 1, "--config": 1, "-p": 1, "--profile": 1, "--search": 0, "--oss": 0},
+}
+SHELLS = {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "nu", "xonsh"}
+
+
+# ---- small helpers ---------------------------------------------------------------------
+
+def out(value):
+    print(json.dumps(value))
+
+
+def fail(message, code=1):
+    print(f"harness-accounts: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_private(path, text):
+    tmp = f"{path}.tmp-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def write_json(path, value):
+    write_private(path, json.dumps(value, indent=1) + "\n")
+
+
+class Lock:
+    """One writer at a time for settings, state and the pick files."""
+    def __init__(self, name="lock", wait=True):
+        self.path, self.wait, self.fd = os.path.join(ROOT, f".{name}"), wait, None
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            os.close(self.fd)
+            self.fd = None
+        return self.fd is not None
+
+    def __exit__(self, *_):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+
+
+def settings():
+    s = dict(DEFAULTS)
+    s.update({k: v for k, v in (read_json(SETTINGS) or {}).items() if k in DEFAULTS})
+    for key in ("order", "paused"):
+        s[key] = {t: list((s.get(key) or {}).get(t) or []) for t in TOOLS}
+    s["names"] = dict(s.get("names") or {})
+    return s
+
+
+def save_settings(s):
+    write_json(SETTINGS, s)
+
+
+def state():
+    st = read_json(STATE) or {}
+    return {"cooldowns": dict(st.get("cooldowns") or {}), "handled": list(st.get("handled") or [])}
+
+
+def save_state(st):
+    now = time.time()
+    st["cooldowns"] = {k: v for k, v in st["cooldowns"].items() if v > now}
+    st["handled"] = st["handled"][-200:]
+    write_json(STATE, st)
+
+
+def tool_arg(value):
+    if value not in TOOLS:
+        fail("say claude or codex", 64)
+    return value
+
+
+def account_path(tool, account_id):
+    return "" if account_id == "default" else os.path.join(ROOT, tool, account_id)
+
+
+def account_dir(tool, account_id):
+    if not ID_RE.match(account_id or ""):
+        fail(f"no such {tool} account: {account_id}", 64)
+    path = os.path.join(ROOT, tool, account_id)
+    if not os.path.isdir(path) or os.path.islink(path):
+        fail(f"no such {tool} account: {account_id}", 64)
+    return path
+
+
+def account_ids(tool):
+    base = os.path.join(ROOT, tool)
+    found = []
+    for name in os.listdir(base) if os.path.isdir(base) else []:
+        path = os.path.join(base, name)
+        if ID_RE.match(name) and os.path.isdir(path) and not os.path.islink(path):
+            found.append((_created(path), name))
+    return [name for _, name in sorted(found)]
+
+
+def _created(path):
+    try:
+        with open(os.path.join(path, ".harness-account"), encoding="utf-8") as f:
+            return float(json.load(f).get("created", 0))
+    except (OSError, ValueError, AttributeError):
+        return 0.0
+
+
+def ordered_ids(tool, s=None):
+    """default and every added account, in the saved order (new ones at the end)."""
+    s = s or settings()
+    every = ["default"] + account_ids(tool)
+    saved = [i for i in s["order"][tool] if i in every]
+    return saved + [i for i in every if i not in saved]
+
+
+def selected_id(tool):
+    try:
+        with open(os.path.join(ROOT, f"{tool}.selected"), encoding="utf-8") as f:
+            pick = f.read().strip()
+    except OSError:
+        return "default"
+    prefix = os.path.join(ROOT, tool) + "/"
+    if pick.startswith(prefix) and os.path.isdir(pick):
+        return pick[len(prefix):]
+    return "default"
+
+
+def select(tool, account_id):
+    write_private(os.path.join(ROOT, f"{tool}.selected"), account_path(tool, account_id))
+
+
+def which(program):
+    """A program on PATH, skipping our wrappers."""
+    ours = os.path.realpath(BIN)
+    for d in os.environ.get("PATH", "").split(os.pathsep) + [os.path.join(HOME, ".local", "bin"),
+                                                             "/opt/homebrew/bin", "/usr/local/bin"]:
+        if not d or os.path.realpath(d) == ours:
+            continue
+        candidate = os.path.join(d, program)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def jwt_payload(token):
+    try:
+        part = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except Exception:
+        return {}
+
+
+def run_json(args, timeout=10):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+# ---- identity -------------------------------------------------------------------------
+
+def claude_identity(config_dir):
+    path = os.path.join(config_dir, ".claude.json") if config_dir else os.path.join(HOME, ".claude.json")
+    account = (read_json(path) or {}).get("oauthAccount") or {}
+    email = account.get("emailAddress")
+    if not email:
+        return None
+    return {"email": email, "org": account.get("organizationName") or "",
+            "orgId": account.get("organizationUuid") or ""}
+
+
+def codex_identity(home):
+    auth = read_json(os.path.join(home or DEFAULT_DIR["codex"], "auth.json")) or {}
+    tokens = auth.get("tokens") or {}
+    if not tokens.get("id_token"):
+        return {"email": "API key", "org": "", "orgId": ""} if auth.get("OPENAI_API_KEY") else None
+    claims = jwt_payload(tokens["id_token"])
+    profile = claims.get("https://api.openai.com/profile") or {}
+    auth_claim = claims.get("https://api.openai.com/auth") or {}
+    email = claims.get("email") or profile.get("email")
+    if not email:
+        return None
+    return {"email": email, "org": auth_claim.get("workspace_name") or "",
+            "orgId": tokens.get("account_id") or auth_claim.get("chatgpt_account_id") or ""}
+
+
+def identity(tool, path):
+    return claude_identity(path) if tool == "claude" else codex_identity(path)
+
+
+def label(tool, account_id, s=None):
+    s = s or settings()
+    who = identity(tool, account_path(tool, account_id))
+    name = s["names"].get(f"{tool}:{account_id}")
+    email = who["email"] if who else None
+    return name or email or ("default login" if account_id == "default" else f"account {account_id}")
+
+
+# ---- Claude's Keychain item -----------------------------------------------------------
+
+def keychain_service(config_dir):
+    """Claude Code names its Keychain item after the config folder it was given."""
+    if not config_dir:
+        return "Claude Code-credentials"
+    suffix = hashlib.sha256(unicodedata.normalize("NFC", config_dir).encode()).hexdigest()[:8]
+    return f"Claude Code-credentials-{suffix}"
+
+
+def keychain_user():
+    user = os.environ.get("USER") or os.environ.get("USERNAME") or ""
+    return user if re.match(r"^[A-Za-z0-9._-]+$", user) else "claude-code-user"
+
+
+def claude_credentials(config_dir):
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", keychain_service(config_dir),
+                            "-a", keychain_user(), "-w"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout).get("claudeAiOauth")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    creds = read_json(os.path.join(config_dir or DEFAULT_DIR["claude"], ".credentials.json")) or {}
+    return creds.get("claudeAiOauth")
+
+
+def signin_expires(tool, account_id):
+    """When this login's refresh token runs out (epoch seconds): after it, the account must sign
+    in again. Claude Code 2.1.x records it; None when unknown (Codex, older Claude)."""
+    if tool != "claude":
+        return None
+    creds = claude_credentials(account_path(tool, account_id)) or {}
+    return epoch_seconds(creds.get("refreshTokenExpiresAt")) if creds.get("refreshToken") else None
+
+
+def signed_in(tool, account_id):
+    """Has a login, and its sign-in hasn't run out."""
+    if not identity(tool, account_path(tool, account_id)):
+        return False
+    ends = signin_expires(tool, account_id)
+    return ends is None or ends > time.time()
+
+
+# ---- usage ----------------------------------------------------------------------------
+
+def curl_json(url, headers):
+    """GET with curl; headers go through stdin so tokens never show in `ps`."""
+    r = subprocess.run(["curl", "-sS", "-m", "12", "-H", "@-", "-w", "\n%{http_code}", url],
+                       input="".join(f"{k}: {v}\n" for k, v in headers.items()),
+                       capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        raise RuntimeError("Network issue")
+    body, _, status = r.stdout.rpartition("\n")
+    return int(status or 0), body
+
+
+def epoch_seconds(value):
+    if isinstance(value, (int, float)):
+        return value / 1000 if value > 1e10 else value
+    if isinstance(value, str) and value:
+        try:
+            return float(value) / (1000 if float(value) > 1e10 else 1)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    return None
+
+
+def claude_usage(path):
+    creds = claude_credentials(path)
+    if not creds or not creds.get("accessToken"):
+        return {"status": "signed-out", "error": "Signed out"}
+    plan = creds.get("subscriptionType") or ""
+    expires = epoch_seconds(creds.get("expiresAt"))
+    if expires and expires < time.time():
+        return {"plan": plan, "status": "waiting", "error": "Updates when Claude runs"}
+    status, body = curl_json("https://api.anthropic.com/api/oauth/usage", {
+        "Authorization": f"Bearer {creds['accessToken']}",
+        "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": "claude-code/2.1.0",
+    })
+    if status == 401:
+        return {"plan": plan, "status": "waiting", "error": "Updates when Claude runs"}
+    if status != 200:
+        return {"plan": plan, "status": "error", "error": "Usage unavailable"}
+    data = json.loads(body)
+
+    def window(raw, minutes):
+        if not isinstance(raw, dict):
+            return None
+        pct = raw.get("utilization", raw.get("used_percentage"))
+        if not isinstance(pct, (int, float)):
+            return None
+        return {"pct": max(0, min(100, pct)), "resets": epoch_seconds(raw.get("resets_at")), "minutes": minutes}
+
+    return {"plan": plan, "status": "ok", "session": window(data.get("five_hour"), 300),
+            "week": window(data.get("seven_day"), 10080)}
+
+
+def codex_usage(home):
+    auth = read_json(os.path.join(home or DEFAULT_DIR["codex"], "auth.json")) or {}
+    tokens = auth.get("tokens") or {}
+    token = tokens.get("access_token")
+    if not token:
+        if auth.get("OPENAI_API_KEY"):
+            return {"status": "error", "error": "API key login: no plan limits"}
+        return {"status": "signed-out", "error": "Signed out"}
+    claims = jwt_payload(token)
+    if claims.get("exp") and claims["exp"] < time.time():
+        return {"status": "waiting", "error": "Updates when Codex runs"}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "codex_cli_rs", "OpenAI-Beta": "codex-1",
+               "originator": "codex_cli_rs"}
+    if tokens.get("account_id"):
+        headers["ChatGPT-Account-Id"] = tokens["account_id"]
+    status, body = curl_json("https://chatgpt.com/backend-api/wham/usage", headers)
+    if status == 401:
+        return {"status": "waiting", "error": "Updates when Codex runs"}
+    if status != 200:
+        return {"status": "error", "error": "Usage unavailable"}
+    data = json.loads(body)
+    limits = data.get("rate_limit") or {}
+
+    def window(raw):
+        if not isinstance(raw, dict) or not isinstance(raw.get("used_percent"), (int, float)):
+            return None
+        return {"pct": max(0, min(100, raw["used_percent"])), "resets": epoch_seconds(raw.get("reset_at")),
+                "minutes": round((raw.get("limit_window_seconds") or 0) / 60)}
+
+    windows = [w for w in (window(limits.get("primary_window")), window(limits.get("secondary_window"))) if w]
+    session = next((w for w in windows if 0 < w["minutes"] <= 24 * 60), None)
+    week = next((w for w in windows if w["minutes"] > 24 * 60), None)
+    if not session and not week and windows:
+        session = windows[0]
+    return {"plan": data.get("plan_type") or "", "status": "ok", "session": session, "week": week}
+
+
+def fetch_usage(tool, account_id):
+    path = account_path(tool, account_id)
+    try:
+        report = claude_usage(path) if tool == "claude" else codex_usage(path)
+    except Exception:
+        report = {"status": "error", "error": "Network issue"}
+    report["at"] = time.time()
+    return report
+
+
+def usage_cache():
+    return read_json(USAGE) or {}
+
+
+def store_usage(reports):
+    with Lock("usage"):
+        cache = usage_cache()
+        cache.update(reports)
+        known = {f"{t}:{i}" for t in TOOLS for i in ["default"] + account_ids(t)}
+        write_json(USAGE, {k: v for k, v in cache.items() if k in known})
+
+
+def refresh_usage(keys):
+    """Fetch usage for (tool, id) pairs at once; returns {key: report}."""
+    keys = [(t, i) for t, i in keys if identity(t, account_path(t, i))]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        reports = dict(zip([f"{t}:{i}" for t, i in keys], pool.map(lambda k: fetch_usage(*k), keys)))
+    if reports:
+        store_usage(reports)
+    return reports
+
+
+def tightest(report):
+    """The highest used % among the windows, None when unknown."""
+    if not report or report.get("status") != "ok":
+        return None
+    values = [w["pct"] for w in (report.get("session"), report.get("week")) if w]
+    return max(values) if values else None
+
+
+def fresh_usage(tool, account_id, cache, max_age=USAGE_FRESH):
+    key = f"{tool}:{account_id}"
+    report = cache.get(key)
+    if not report or time.time() - report.get("at", 0) > max_age:
+        report = refresh_usage([(tool, account_id)]).get(key) or report
+        if report:
+            cache[key] = report
+    return report
+
+
+# ---- picking the next account ---------------------------------------------------------
+
+def next_account(tool, source, limit, s, st, cache):
+    """First account after `source` in the saved order whose tightest window is below
+    `limit` (%), skipping paused, signed-out and cooling-down ones. (None, reason) if none."""
+    order = ordered_ids(tool, s)
+    if source in order:
+        i = order.index(source)
+        order = order[i + 1:] + order[:i]
+    others = [a for a in order if a != source]
+    if not others:
+        return None, f"No other {NAME[tool]} account to switch to."
+    reasons = []
+    for account in others:
+        if account in s["paused"][tool]:
+            reasons.append("paused")
+            continue
+        if not signed_in(tool, account):
+            reasons.append("signed-out")
+            continue
+        if st["cooldowns"].get(f"{tool}:{account}", 0) > time.time():
+            reasons.append("out")
+            continue
+        used = tightest(fresh_usage(tool, account, cache))
+        if used is not None and used >= limit:
+            reasons.append("out")
+            continue
+        return account, None
+    if all(r == "paused" for r in reasons):
+        return None, "The other accounts are paused."
+    if all(r == "signed-out" for r in reasons):
+        return None, "The other accounts need signing in."
+    return None, f"Every {NAME[tool]} account is out."
+
+
+# ---- running agents in Herdr ----------------------------------------------------------
+
+def process_env(pid, var):
+    try:
+        r = subprocess.run(["ps", "-E", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(rf"(?:^|\s){var}=(\S*)", r.stdout)
+    return m.group(1) if m else ""
+
+
+def account_of_dir(tool, folder):
+    if not folder:
+        return "default"
+    prefix = os.path.join(ROOT, tool) + "/"
+    if folder.startswith(prefix):
+        rest = folder[len(prefix):].split("/")[0]
+        return rest if ID_RE.match(rest) else None
+    return "default" if os.path.realpath(folder) == os.path.realpath(DEFAULT_DIR[tool]) else None
+
+
+def tail_records(path, size=400_000):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            end = f.tell()
+            f.seek(max(0, end - size))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    lines = data.splitlines()
+    if end > size:
+        lines = lines[1:]
+    records = []
+    for line in lines:
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            pass
+    return records
+
+
+MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+CLAUDE_LIMIT_RE = re.compile(r"^(?:You(?:'|’)ve hit your (?:[\w-]+ )*limit\b|Claude AI usage limit reached)", re.I)
+CLAUDE_RESET_RE = re.compile(r"\bresets (?:([A-Z][a-z]{2}) (\d{1,2}), (?:(\d{4}), )?)?(\d{1,2})(?::(\d{2}))? ?(am|pm)\b(?: \(([^)]+)\))?", re.I)
+
+
+def parse_claude_reset(text, at):
+    legacy = re.search(r"usage limit reached\|(\d{9,11})", text, re.I)
+    if legacy:
+        return int(legacy.group(1))
+    m = CLAUDE_RESET_RE.search(text)
+    if not m:
+        return None
+    mon, day, year, hour, minute, ampm, zone = m.groups()
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(zone) if zone else datetime.now().astimezone().tzinfo
+    except Exception:
+        tz = datetime.now().astimezone().tzinfo
+    base = datetime.fromtimestamp(at, tz)
+    h = int(hour) % 12 + (12 if ampm.lower() == "pm" else 0)
+    try:
+        if mon:
+            when = datetime(int(year or base.year), MONTHS[mon.lower()], int(day), h, int(minute or 0), tzinfo=tz)
+            if when.timestamp() < at - 86400 and not year:
+                when = when.replace(year=when.year + 1)
+        else:
+            when = base.replace(hour=h, minute=int(minute or 0), second=0, microsecond=0)
+            if when.timestamp() <= at:
+                when += timedelta(days=1)
+    except (ValueError, KeyError):
+        return None
+    return when.timestamp()
+
+
+def record_time(record):
+    t = record.get("timestamp")
+    if isinstance(t, str):
+        try:
+            return datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return time.time()
+
+
+def claude_session(pid):
+    """(session id, transcript path, account) of a running claude process."""
+    dirs = [("default", DEFAULT_DIR["claude"])] + [(i, os.path.join(ROOT, "claude", i)) for i in account_ids("claude")]
+    for account, folder in dirs:
+        info = read_json(os.path.join(folder, "sessions", f"{pid}.json"))
+        if info and info.get("sessionId"):
+            sid = info["sessionId"]
+            found = glob.glob(os.path.join(DEFAULT_DIR["claude"], "projects", "*", f"{sid}.jsonl"))
+            if not found and account != "default":
+                found = glob.glob(os.path.join(folder, "projects", "*", f"{sid}.jsonl"))
+            return sid, (found[0] if found else None), account
+    env = process_env(pid, ENV_VAR["claude"])
+    return None, None, account_of_dir("claude", env) if env is not None else None
+
+
+def claude_limit(transcript):
+    """The usage-limit stop at the end of a Claude transcript: {key, resets} or None."""
+    for record in reversed(tail_records(transcript)):
+        kind = record.get("type")
+        if kind not in ("user", "assistant"):
+            continue
+        if kind == "user":
+            content = (record.get("message") or {}).get("content")
+            if isinstance(content, list) and content and all(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
+                continue
+            return None
+        if record.get("isMeta"):
+            continue
+        content = (record.get("message") or {}).get("content")
+        text = content[0].get("text", "") if isinstance(content, list) and content and isinstance(content[0], dict) else str(content or "")
+        limited = record.get("apiError") == "usage_limit_reached" or (
+            record.get("isApiErrorMessage") and record.get("error") == "rate_limit" and CLAUDE_LIMIT_RE.match(text.strip()))
+        if not limited:
+            return None
+        at = record_time(record)
+        return {"key": record.get("uuid") or str(at), "resets": parse_claude_reset(text, at), "text": text.strip()[:200]}
+    return None
+
+
+def process_started(pid):
+    """Epoch seconds the process started, from ps's elapsed time ([[dd-]hh:]mm:ss)."""
+    try:
+        r = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.match(r"^\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s*$", r.stdout)
+    if not m:
+        return None
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return time.time() - (((d * 24 + h) * 60 + mi) * 60 + s) - 5
+
+
+def lsof_paths(pid):
+    try:
+        r = subprocess.run(["lsof", "-p", str(pid), "-Fn"], capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line[1:] for line in r.stdout.splitlines() if line.startswith("n/")]
+
+
+def codex_session(pid, cwd):
+    """(session id, rollout path, account) of a running codex process."""
+    paths = lsof_paths(pid)
+    rollout = next((p for p in paths if re.search(r"/sessions/.+/rollout-[^/]+\.jsonl$", p)), None)
+    # Its own files (logs, state databases) sit in its CODEX_HOME; sessions are shared, so skip those.
+    account = None
+    for p in paths:
+        if p.startswith(os.path.join(ROOT, "codex") + "/"):
+            account = account_of_dir("codex", p)
+            if account:
+                break
+    if account is None and any(p.startswith(DEFAULT_DIR["codex"] + "/") and "/sessions/" not in p for p in paths):
+        account = "default"
+    if account is None:
+        env = process_env(pid, ENV_VAR["codex"])
+        account = account_of_dir("codex", env) if env is not None else None
+    started = process_started(pid)
+    if not rollout and cwd and started:
+        # Codex may not keep the file open: the newest rollout for this folder written since
+        # this process started (an older one would be another conversation).
+        recent = sorted(glob.glob(os.path.join(DEFAULT_DIR["codex"], "sessions", "*", "*", "*", "rollout-*.jsonl")),
+                        key=lambda p: os.path.getmtime(p), reverse=True)[:40]
+        for p in (p for p in recent if os.path.getmtime(p) >= started):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    meta = json.loads(f.readline()).get("payload") or {}
+            except (OSError, ValueError):
+                continue
+            if meta.get("cwd") == cwd:
+                rollout = p
+                break
+    sid = None
+    if rollout:
+        try:
+            with open(rollout, encoding="utf-8") as f:
+                sid = (json.loads(f.readline()).get("payload") or {}).get("id")
+        except (OSError, ValueError):
+            pass
+        if not sid:
+            m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", rollout)
+            sid = m.group(1) if m else None
+    return sid, rollout, account
+
+
+def codex_limit(rollout):
+    records = tail_records(rollout)
+    limits = None
+    for record in records:
+        payload = record.get("payload") or {}
+        if record.get("type") == "event_msg" and payload.get("type") == "token_count" and payload.get("rate_limits"):
+            limits = payload["rate_limits"]
+    for record in reversed(records):
+        payload = record.get("payload") or {}
+        kind = payload.get("type")
+        if record.get("type") == "event_msg" and kind in ("user_message", "task_started", "turn_started"):
+            return None
+        if record.get("type") == "event_msg" and kind in ("task_complete", "turn_complete"):
+            error = payload.get("error")
+            if not error:
+                return None
+            info = error.get("codex_error_info") if isinstance(error, dict) else None
+            code = info if isinstance(info, str) else next(iter(info), None) if isinstance(info, dict) else None
+            message = error.get("message", "") if isinstance(error, dict) else str(error)
+            if code != "usage_limit_exceeded" and "usage limit" not in message.lower():
+                return None
+            resets = None
+            if limits:
+                windows = [w for w in (limits.get("primary"), limits.get("secondary")) if isinstance(w, dict)]
+                spent = [w for w in windows if (w.get("used_percent") or 0) >= 100] or \
+                        [w for w in windows if (w.get("used_percent") or 0) >= 90]
+                stamps = [epoch_seconds(w.get("resets_at")) for w in spent if w.get("resets_at")]
+                resets = max(stamps) if stamps else None
+            return {"key": payload.get("turn_id") or str(record_time(record)), "resets": resets, "text": message[:200]}
+    return None
+
+
+def hc_cmd():
+    return which("hc") or "hc"
+
+
+def scan_panes():
+    """Every live Claude/Codex pane on this computer, with its account and whether its
+    last turn ended on a usage limit."""
+    listing = run_json([hc_cmd(), "ls", "--json"]) or {}
+    panes = []
+    for t in listing.get("terminals") or []:
+        address, agent = t.get("address") or "", (t.get("agent") or "").lower()
+        if "/" in address or t.get("state") != "live":
+            continue
+        tool = "claude" if agent.startswith("claude") else "codex" if agent.startswith("codex") else None
+        if not tool:
+            continue
+        detail = run_json([hc_cmd(), "get", address, "--json"]) or {}
+        fg = detail.get("foreground") or {}
+        pid = fg.get("pid")
+        if not pid:
+            continue
+        cwd = fg.get("cwd") or detail.get("cwd")
+        if tool == "claude":
+            sid, log, account = claude_session(pid)
+            limit = claude_limit(log) if log else None
+        else:
+            sid, log, account = codex_session(pid, cwd)
+            limit = codex_limit(log) if log else None
+        argv = fg.get("argv") or []
+        panes.append({
+            "address": address, "where": t.get("where") or address, "tool": tool, "pid": pid,
+            "status": t.get("status") or "idle", "cwd": cwd, "session": sid, "log": log,
+            "account": account, "argv": argv, "title": detail.get("title") or "",
+            "shell": os.path.basename((detail.get("argv") or [""])[0]).lstrip("-") in SHELLS,
+            "space": (detail.get("labels") or {}).get("herdr.space"),
+            "limit": limit,
+        })
+    return panes
+
+
+def kept_flags(tool, argv):
+    keep, spec, i = [], KEEP_FLAGS[tool], 1
+    while i < len(argv):
+        arg = argv[i]
+        name = arg.split("=", 1)[0]
+        if name in spec:
+            if spec[name] and "=" not in arg and i + 1 < len(argv):
+                keep += [arg, argv[i + 1]]
+                i += 2
+                continue
+            keep.append(arg)
+        i += 1
+    return keep
+
+
+def wait_for_exit(address, pid, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        fg = (run_json([hc_cmd(), "get", address, "--json"]) or {}).get("foreground") or {}
+        if fg.get("pid") != pid:
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def herdr_new_tab(space, folder, name, argv):
+    app = which("herdr-app") or "herdr-app"
+    args = {"name": name, "folder": folder, "argv": argv, "focus": False}
+    if space:
+        args["space"] = space
+    try:
+        subprocess.run([app, "do", "tab.new", json.dumps(args)], capture_output=True, timeout=15)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def restart_pane(pane, account, prompt):
+    """Stop the agent in this pane and resume its conversation on `account`."""
+    tool = pane["tool"]
+    if not pane.get("session"):
+        raise RuntimeError("can't tell which conversation this pane is running")
+    resume = ["--resume", pane["session"]] if tool == "claude" else ["resume", pane["session"]]
+    argv = [tool] + resume + kept_flags(tool, pane.get("argv") or []) + ([CONTINUE_PROMPT] if prompt else [])
+    try:
+        os.kill(pane["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    if not wait_for_exit(pane["address"], pane["pid"], 8):
+        try:
+            os.kill(pane["pid"], signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        wait_for_exit(pane["address"], pane["pid"], 3)
+    if pane.get("shell"):
+        time.sleep(0.6)  # let the shell draw its prompt
+        line = f"HARNESS_ACCOUNT={account} " + " ".join(shlex.quote(a) for a in argv)
+        # Run from inside a Herdr terminal, hc tags what it types as a message from that terminal;
+        # without its identity it types the line as is.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+        r = subprocess.run([hc_cmd(), "send", pane["address"], line], capture_output=True, timeout=10, env=env)
+        if r.returncode != 0:
+            raise RuntimeError("couldn't type into the pane")
+    elif not herdr_new_tab(pane.get("space"), pane.get("cwd"), f"{NAME[tool]} (resumed)",
+                           ["env", f"HARNESS_ACCOUNT={account}"] + argv):
+        raise RuntimeError("couldn't open a tab to resume in")
+
+
+def handoff_pane(pane, target_account):
+    """Continue a pane's work in the other agent, in a new tab in the same folder."""
+    source, target = pane["tool"], ("codex" if pane["tool"] == "claude" else "claude")
+    where = f" Its transcript (JSONL) is at {pane['log']}." if pane.get("log") else ""
+    prompt = (f"Continue work from a {NAME[source]} session in this folder that ran out of usage.{where} "
+              "Read the end of it to see what was being worked on and what was left, then carry on. "
+              f"The prior {NAME[source]} session is read-only context; do not resume or modify it.")
+    argv = ["env", f"HARNESS_ACCOUNT={target_account}", target] + (["--no-daemon"] if target == "codex" else []) + [prompt]
+    if not herdr_new_tab(pane.get("space"), pane.get("cwd"), f"{NAME[target]} (handoff)", argv):
+        raise RuntimeError("couldn't open a tab for the handoff")
+
+
+# ---- commands -------------------------------------------------------------------------
+
+def cmd_list():
+    s, st, cache = settings(), state(), usage_cache()
+    accounts = {}
+    for tool in TOOLS:
+        pick = selected_id(tool)
+        rows = []
+        for account in ordered_ids(tool, s):
+            key = f"{tool}:{account}"
+            who = identity(tool, account_path(tool, account))
+            if account != "default":
+                if who:
+                    mark_signed_in(tool, account)
+                elif abandoned(tool, account):
+                    remove_account(tool, account)
+                    continue
+            rows.append({"id": account, "default": account == "default", "selected": account == pick,
+                         "identity": who,
+                         "name": s["names"].get(key, ""), "paused": account in s["paused"][tool],
+                         "cooldown": st["cooldowns"].get(key) if st["cooldowns"].get(key, 0) > time.time() else None,
+                         "usage": cache.get(key), "signinExpires": signin_expires(tool, account)})
+        accounts[tool] = rows
+    out({"settings": {k: s[k] for k in ("autoSwitch", "threshold", "retryLimited", "handoff", "onSwitch", "showLeft")},
+         "accounts": accounts})
+
+
+def link_into(path, source, name):
+    link = os.path.join(path, name)
+    if not os.path.lexists(link):
+        os.symlink(os.path.join(source, name), link)
+
+
+def cmd_new(tool):
+    os.makedirs(os.path.join(ROOT, tool), mode=0o700, exist_ok=True)
+    account_id = uuid.uuid4().hex[:8]
+    path = os.path.join(ROOT, tool, account_id)
+    os.mkdir(path, 0o700)
+    write_private(os.path.join(path, ".harness-account"), json.dumps({"tool": tool, "created": time.time()}) + "\n")
+    source = DEFAULT_DIR[tool]
+    os.makedirs(source, mode=0o700, exist_ok=True)
+    if tool == "claude":
+        for name in CLAUDE_SHARED_DIRS:
+            os.makedirs(os.path.join(source, name), exist_ok=True)
+        if not os.path.exists(os.path.join(source, "history.jsonl")):
+            open(os.path.join(source, "history.jsonl"), "a").close()
+        for name in sorted(os.listdir(source)):
+            if (name in CLAUDE_PRIVATE or name.startswith(CLAUDE_PRIVATE_PREFIX)
+                    or name.endswith(".lock") or ".tmp" in name):
+                continue
+            link_into(path, source, name)
+        # MCP servers, trusted folders and onboarding come along; the login doesn't.
+        base = read_json(os.path.join(HOME, ".claude.json")) or {}
+        write_private(os.path.join(path, ".claude.json"),
+                      json.dumps({k: v for k, v in base.items() if k not in CLAUDE_AUTH_KEYS}, indent=2) + "\n")
+    else:
+        for name in CODEX_SHARED:
+            if os.path.lexists(os.path.join(source, name)):
+                link_into(path, source, name)
+    out({"id": account_id, "path": path})
+
+
+def cmd_login(tool, account_id):
+    default = account_id == "default"
+    path = "" if default else account_dir(tool, account_id)
+    real = which(tool)
+    if not real:
+        fail(f"can't find {tool} on PATH", 127)
+    env = dict(os.environ)
+    env.pop("HARNESS_ACCOUNT", None)
+    if default:
+        env.pop(ENV_VAR[tool], None)
+    else:
+        env[ENV_VAR[tool]] = path
+    args = [real, "auth", "login"] if tool == "claude" else [real, "login"]
+    print(f"Signing in a {NAME[tool]} account. Its login is kept in {path or DEFAULT_DIR[tool]}\n", flush=True)
+
+    def closed(signum, _frame):
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, closed)
+    code, child = 1, None
+    try:
+        child = subprocess.Popen(args, env=env)
+        code = child.wait()
+    finally:
+        if child and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        who = identity(tool, path)
+        if default:
+            print(f"\nSigned in as {who['email']}. You can close this tab." if who else "\nNot signed in.")
+        elif who:
+            mark_signed_in(tool, account_id)
+            print(f"\nSigned in as {who['email']}. You can close this tab.")
+        elif not signed_in_before(tool, account_id):
+            remove_account(tool, account_id)  # a closed tab or a failed login leaves nothing behind
+            print("\nNot signed in. Nothing was added.")
+        else:
+            print("\nNot signed in. The account keeps its previous login state.")
+    return code
+
+
+def cmd_use(tool, account_id):
+    if account_id != "default":
+        account_dir(tool, account_id)
+        if not identity(tool, account_path(tool, account_id)):
+            fail("that account isn't signed in yet", 65)
+    with Lock():
+        before = selected_id(tool)
+        select(tool, account_id)
+    out({"selected": account_id, "previous": before})
+
+
+def marker(tool, account_id):
+    return os.path.join(account_path(tool, account_id), ".harness-account")
+
+
+def signed_in_before(tool, account_id):
+    return bool((read_json(marker(tool, account_id)) or {}).get("signedIn"))
+
+
+def mark_signed_in(tool, account_id):
+    m = read_json(marker(tool, account_id)) or {"tool": tool}
+    if not m.get("signedIn"):
+        m["signedIn"] = True
+        write_private(marker(tool, account_id), json.dumps(m) + "\n")
+
+
+def abandoned(tool, account_id):
+    """Never signed in and no sign-in running for it (its tab was closed or killed)."""
+    m = read_json(marker(tool, account_id)) or {}
+    if m.get("signedIn") or time.time() - m.get("created", 0) < 30:
+        return False
+    r = subprocess.run(["pgrep", "-f", f"harness-accounts login {tool} {account_id}"], capture_output=True)
+    return r.returncode != 0
+
+
+def cmd_remove(tool, account_id):
+    remove_account(tool, account_id)
+    out({"removed": account_id})
+
+
+def remove_account(tool, account_id):
+    path = account_dir(tool, account_id)
+    with Lock():
+        if selected_id(tool) == account_id:
+            select(tool, "default")
+        s = settings()
+        s["order"][tool] = [i for i in s["order"][tool] if i != account_id]
+        s["paused"][tool] = [i for i in s["paused"][tool] if i != account_id]
+        s["names"].pop(f"{tool}:{account_id}", None)
+        save_settings(s)
+    real = which(tool)
+    if real and identity(tool, path):
+        args = [real, "auth", "logout"] if tool == "claude" else [real, "logout"]
+        try:
+            subprocess.run(args, env=dict(os.environ, **{ENV_VAR[tool]: path}),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if tool == "claude":
+        for _ in range(4):  # each call deletes one item
+            if subprocess.run(["security", "delete-generic-password", "-s", keychain_service(path)],
+                              capture_output=True).returncode != 0:
+                break
+    shutil.rmtree(path)  # links inside are removed, never followed
+
+
+def check_account(tool, account_id):
+    if account_id != "default":
+        account_dir(tool, account_id)
+
+
+def cmd_name(tool, account_id, text):
+    check_account(tool, account_id)
+    with Lock():
+        s = settings()
+        text = text.strip()[:120]
+        if text:
+            s["names"][f"{tool}:{account_id}"] = text
+        else:
+            s["names"].pop(f"{tool}:{account_id}", None)
+        save_settings(s)
+    out({"name": text})
+
+
+def cmd_pause(tool, account_id, on):
+    check_account(tool, account_id)
+    with Lock():
+        s = settings()
+        paused = [i for i in s["paused"][tool] if i != account_id]
+        if on == "on":
+            paused.append(account_id)
+        s["paused"][tool] = paused
+        save_settings(s)
+    out({"paused": on == "on"})
+
+
+def cmd_order(tool, account_id, direction):
+    check_account(tool, account_id)
+    with Lock():
+        s = settings()
+        order = ordered_ids(tool, s)
+        i = order.index(account_id)
+        j = i - 1 if direction == "up" else i + 1
+        if 0 <= j < len(order):
+            order[i], order[j] = order[j], order[i]
+        s["order"][tool] = order
+        save_settings(s)
+    out({"order": order})
+
+
+def cmd_set(key, raw):
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = raw
+    valid = {
+        "autoSwitch": lambda v: isinstance(v, bool), "retryLimited": lambda v: isinstance(v, bool),
+        "handoff": lambda v: isinstance(v, bool), "showLeft": lambda v: isinstance(v, bool),
+        "threshold": lambda v: isinstance(v, int) and 50 <= v <= 100,
+        "onSwitch": lambda v: v in ("ask", "restart", "keep"),
+    }
+    if key not in valid or not valid[key](value):
+        fail(f"bad setting: {key} {raw}", 64)
+    with Lock():
+        s = settings()
+        s[key] = value
+        save_settings(s)
+    out({key: value})
+
+
+def cmd_usage(tool, account_id):
+    check_account(tool, account_id)
+    out(fetch_usage(tool, account_id) if not identity(tool, account_path(tool, account_id))
+        else refresh_usage([(tool, account_id)]).get(f"{tool}:{account_id}"))
+
+
+def cmd_refresh():
+    out(refresh_usage([(t, i) for t in TOOLS for i in ["default"] + account_ids(t)]))
+
+
+def public_pane(p):
+    return {k: p[k] for k in ("address", "where", "tool", "status", "cwd", "session", "account", "title", "limit")}
+
+
+def find_pane(address):
+    pane = next((p for p in scan_panes() if p["address"] == address), None)
+    if not pane:
+        fail(f"no Claude or Codex agent in {address}", 66)
+    return pane
+
+
+def cmd_panes():
+    out([public_pane(p) for p in scan_panes()])
+
+
+def cmd_move(address, account_id):
+    pane = find_pane(address)
+    check_account(pane["tool"], account_id)
+    if pane["status"] == "working":
+        fail("that agent is working; wait for its turn to end", 65)
+    restart_pane(pane, account_id, prompt=bool(pane["limit"]))
+    out({"moved": address, "to": account_id})
+
+
+def handoff_target(tool, s, st, cache, auto):
+    """The `tool` account a handoff goes to: the selected one if it can take the work, else the
+    next one that can. Paused only counts for automatic switching. None when none can."""
+    pick = selected_id(tool)
+    used = tightest(fresh_usage(tool, pick, cache))
+    if (auto and pick in s["paused"][tool]) or (used is not None and used >= 100) or not signed_in(tool, pick):
+        pick, _ = next_account(tool, pick, 100, s, st, cache)
+    return pick
+
+
+def cmd_handoff(address):
+    pane = find_pane(address)
+    target = "codex" if pane["tool"] == "claude" else "claude"
+    account = handoff_target(target, settings(), state(), usage_cache(), auto=False)
+    if not account:
+        fail(f"no {NAME[target]} account can take the work", 65)
+    handoff_pane(pane, account)
+    out({"handoff": address, "to": target, "account": account})
+
+
+def cmd_tick():
+    """One pass of automatic switching. Prints {panes, events, switched}."""
+    with Lock("tick", wait=False) as got:
+        if not got:
+            out({"panes": None, "events": [], "busy": True})
+            return
+        events, switched, previous = [], {}, {}
+        s, cache = settings(), usage_cache()
+        panes = scan_panes()
+        if s["autoSwitch"]:
+            with Lock():
+                st = state()
+                # 1. A pane whose last turn hit the usage limit: cool its account down, pick the
+                #    next one, and (retryLimited) resume the conversation there.
+                for pane in panes:
+                    limit, tool = pane["limit"], pane["tool"]
+                    if not limit or pane["status"] == "working" or pane["account"] is None:
+                        continue
+                    event_key = f"{tool}:{pane['session']}:{limit['key']}"
+                    if event_key in st["handled"]:
+                        continue
+                    st["handled"].append(event_key)
+                    source = pane["account"]
+                    st["cooldowns"][f"{tool}:{source}"] = limit["resets"] or time.time() + COOLDOWN_DEFAULT
+                    current = selected_id(tool)
+                    target = None
+                    if current != source and current not in s["paused"][tool] and signed_in(tool, current) and \
+                            st["cooldowns"].get(f"{tool}:{current}", 0) <= time.time() and \
+                            (tightest(fresh_usage(tool, current, cache)) or 0) < 100:
+                        target = current
+                    reason = None
+                    if not target:
+                        target, reason = next_account(tool, source, s["threshold"], s, st, cache)
+                    if not target:
+                        target, reason = next_account(tool, source, 100, s, st, cache)
+                    if target:
+                        if current != target:
+                            select(tool, target)
+                            switched[tool] = target
+                            previous.setdefault(tool, current)
+                        if s["retryLimited"]:
+                            try:
+                                restart_pane(pane, target, prompt=True)
+                                events.append({"level": "success", "title": f"Moved to {label(tool, target, s)}",
+                                               "body": f"{pane['where']} hit its limit and resumed here."})
+                            except Exception as e:
+                                events.append({"level": "error", "title": f"Couldn't resume {pane['where']}", "body": str(e)})
+                        else:
+                            events.append({"level": "info", "title": f"Switched to {label(tool, target, s)}",
+                                           "body": f"{pane['where']} hit its limit."})
+                        continue
+                    other = "codex" if tool == "claude" else "claude"
+                    if s["handoff"]:
+                        other_target = handoff_target(other, s, st, cache, auto=True)
+                        if other_target:
+                            try:
+                                handoff_pane(pane, other_target)
+                                events.append({"level": "success", "title": f"Handed off to {NAME[other]}",
+                                               "body": f"Every {NAME[tool]} account is out."})
+                                continue
+                            except Exception as e:
+                                reason = f"Handoff failed: {e}"
+                    events.append({"level": "warning", "title": f"{NAME[tool]} is out of usage", "body": reason})
+                # 2. Threshold: the account new runs use has reached the threshold.
+                for tool in TOOLS:
+                    current = selected_id(tool)
+                    if tool in switched or not identity(tool, account_path(tool, current)):
+                        continue
+                    used = tightest(fresh_usage(tool, current, cache))
+                    if used is None or used < s["threshold"]:
+                        continue
+                    target, _ = next_account(tool, current, s["threshold"], s, st, cache)
+                    if target:
+                        select(tool, target)
+                        switched[tool] = target
+                        previous.setdefault(tool, current)
+                        events.append({"level": "info", "title": f"Switched to {label(tool, target, s)}",
+                                       "body": f"{label(tool, current, s)} reached {round(used)}%."})
+                save_state(st)
+        out({"panes": [public_pane(p) for p in panes], "events": events, "switched": switched,
+             "previous": previous})
+
+
+def cmd_doctor():
+    try:
+        r = subprocess.run(["/bin/zsh", "-ilc", "print -r -- HA:$(whence -p claude):$(whence -p codex)"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        line = next((l for l in r.stdout.splitlines() if l.startswith("HA:")), "HA::")
+    except (OSError, subprocess.TimeoutExpired):
+        line = "HA::"
+    _, claude, codex = line.split(":", 2)
+    ours = os.path.realpath(BIN)
+    ok = {t: bool(p) and os.path.realpath(os.path.dirname(p)) == ours for t, p in (("claude", claude), ("codex", codex))}
+    out({"claude": ok["claude"], "codex": ok["codex"], "claude_path": claude, "codex_path": codex})
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    n = len(rest)
+    if cmd == "list" and n == 0:
+        cmd_list()
+    elif cmd == "new" and n == 1:
+        cmd_new(tool_arg(rest[0]))
+    elif cmd == "login" and n == 2:
+        return cmd_login(tool_arg(rest[0]), rest[1])
+    elif cmd == "use" and n == 2:
+        cmd_use(tool_arg(rest[0]), rest[1])
+    elif cmd == "remove" and n == 2:
+        cmd_remove(tool_arg(rest[0]), rest[1])
+    elif cmd == "name" and n == 3:
+        cmd_name(tool_arg(rest[0]), rest[1], rest[2])
+    elif cmd == "pause" and n == 3 and rest[2] in ("on", "off"):
+        cmd_pause(tool_arg(rest[0]), rest[1], rest[2])
+    elif cmd == "order" and n == 3 and rest[2] in ("up", "down"):
+        cmd_order(tool_arg(rest[0]), rest[1], rest[2])
+    elif cmd == "usage" and n == 2:
+        cmd_usage(tool_arg(rest[0]), rest[1])
+    elif cmd == "refresh" and n == 0:
+        cmd_refresh()
+    elif cmd == "panes" and n == 0:
+        cmd_panes()
+    elif cmd == "move" and n == 2:
+        cmd_move(rest[0], rest[1])
+    elif cmd == "handoff" and n == 1:
+        cmd_handoff(rest[0])
+    elif cmd == "tick" and n == 0:
+        cmd_tick()
+    elif cmd == "set" and n == 2:
+        cmd_set(rest[0], rest[1])
+    elif cmd == "doctor" and n == 0:
+        cmd_doctor()
+    else:
+        fail(f"unknown command: {' '.join(argv)} (try --help)", 64)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

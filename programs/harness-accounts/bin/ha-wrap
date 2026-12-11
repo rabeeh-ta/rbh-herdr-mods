@@ -1,0 +1,51 @@
+#!/bin/sh
+# harness-accounts: runs the real `claude` or `codex` with the account picked in
+# Herdr's Accounts panel. `claude` and `codex` in this folder are links to this
+# file; this folder sits first on PATH (see ~/.zshrc).
+#
+# The pick is a file holding that account's folder (empty: the normal login in
+# ~/.claude or ~/.codex). A CLAUDE_CONFIG_DIR or CODEX_HOME already set wins, so
+# a login tab, a script that sets one, or a child of a running agent keeps its own.
+
+root="${HARNESS_ACCOUNTS_HOME:-$HOME/.config/harness-accounts}"
+tool=$(basename "$0")
+case "$tool" in
+  claude) var=CLAUDE_CONFIG_DIR ;;
+  codex) var=CODEX_HOME ;;
+  *) echo "ha-wrap: call me as claude or codex" >&2; exit 64 ;;
+esac
+
+# The real program: the first one on PATH that isn't in this folder.
+self=$(cd "$(dirname "$0")" && pwd -P)
+real=""
+oldifs=$IFS; IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$self" ] && continue
+  if [ -x "$dir/$tool" ] && [ ! -d "$dir/$tool" ]; then real="$dir/$tool"; break; fi
+done
+IFS=$oldifs
+if [ -z "$real" ]; then echo "$tool: command not found (harness-accounts found no real $tool on PATH)" >&2; exit 127; fi
+
+# HARNESS_ACCOUNT=<id> or =default names one account for this run (a resumed session
+# moving to the next account uses it); otherwise the pick file decides.
+want="${HARNESS_ACCOUNT:-}"
+unset HARNESS_ACCOUNT
+if [ "$want" = "default" ]; then
+  unset "$var"
+elif [ -n "$want" ]; then
+  case "$want" in
+    *[!0-9a-f]*) echo "$tool: HARNESS_ACCOUNT=$want is not an account id" >&2; exit 64 ;;
+  esac
+  [ -d "$root/$tool/$want" ] || { echo "$tool: no $tool account $want" >&2; exit 64; }
+  export "$var=$root/$tool/$want"
+else
+  eval "set_already=\${$var:-}"
+  if [ -z "$set_already" ] && [ -r "$root/$tool.selected" ]; then
+    pick=$(cat "$root/$tool.selected")
+    case "$pick" in
+      "$root/$tool/"*) [ -d "$pick" ] && export "$var=$pick" ;;
+    esac
+  fi
+fi
+exec "$real" "$@"

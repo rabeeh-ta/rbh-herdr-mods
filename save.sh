@@ -26,6 +26,15 @@ for n in $(echo $names | tr ' ' '\n' | sort -u); do
   [ -n "$found" ] || echo "skip    $n (not in $H)"
 done
 
+# Programs: only the files already listed in programs/<name>/bin, so a program's
+# data, and anything else in its folder, never comes here.
+for f in programs/*/bin/*; do
+  [ -f "$f" ] || continue
+  p=$(echo "$f" | cut -d/ -f2); src="$HOME/.config/$p/bin/$(basename "$f")"
+  [ -f "$src" ] && cp -p "$src" "$f"
+done
+for p in programs/*/; do [ -d "$p" ] && echo "program $(basename "$p")"; done
+
 python3 - "$H/keys.json" keys/keys.json layouts <<'PY'
 import json, os, sys
 live, out, layouts = sys.argv[1:]
