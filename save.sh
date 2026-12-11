@@ -6,7 +6,7 @@
 # Key sections for your layouts (layout:<name>) are saved too.
 set -e
 cd "$(dirname "$0")"
-H="${HERDR_HOME:-$HOME/.config/herdr-app}"
+H="${HERDR_APP_HOME:-${HERDR_HOME:-$HOME/.config/herdr-app}}"
 mkdir -p mods layouts keys
 
 names="$*"

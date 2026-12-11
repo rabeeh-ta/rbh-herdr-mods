@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand, home, readTextFile, checking } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -15,6 +15,12 @@ export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+    // Accounts needs its own program (~/.config/harness-accounts): without it, no button.
+    this.accounts = false;
+    if (!checking()) cx.spawn(async (cx) => {
+      const bin = await readTextFile(`${home()}/.config/harness-accounts/bin/harness-accounts`).catch(() => null);
+      this.accounts = Boolean(bin); cx.notify();
+    });
     // Keys open a panel as its button does: "cmd-g": "tabs-graph.graph" in keys.json.
     cx.spawn(async (cx) => { for (;;) { this.togglePanel(await nextCommand()); cx.notify(); } });
   }
@@ -86,7 +92,7 @@ export default class Tabs extends View {
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
-    const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]), "accounts", "graph", "bots"];
+    const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]), ...(this.accounts ? ["accounts"] : []), "graph", "bots"];
     this.syncPanel(space, panel, body, enabled);
     const panelButton = (id, label, icon, extra = []) => {
       const on = panel && !panel.hidden && body?.active === id;
@@ -113,7 +119,7 @@ export default class Tabs extends View {
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
       .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-      .child(panelButton("accounts", "Accounts", "mods/harness-accounts/icons/users.svg", accountsUsage(t)))
+      .when(this.accounts, el => el.child(panelButton("accounts", "Accounts", "mods/harness-accounts/icons/users.svg", accountsUsage(t))))
       .child(panelButton("graph", "Git", "mods/git-graph/icons/graph.svg"))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
